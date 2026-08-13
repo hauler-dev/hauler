@@ -70,6 +70,7 @@ func New(ctx context.Context, ro *flags.CliRootOpts) *cobra.Command {
 	cmd.AddCommand(auditRegistryAuth(ctx, cranecmd.NewCmdAuthLogin("hauler"), "login", ro))
 	cmd.AddCommand(auditRegistryAuth(ctx, cranecmd.NewCmdAuthLogout("hauler"), "logout", ro))
 	addStore(cmd, ro)
+	addCopy(cmd, ro)
 	addVersion(cmd, ro)
 	addCompletion(cmd, ro)
 
