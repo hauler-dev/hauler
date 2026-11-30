@@ -16,13 +16,10 @@ permissions:
   id-token: write
 
 jobs:
-  deploy-pages:
-    name: Deploy GitHub Pages
+  build-pages:
+    name: Build GitHub Pages
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
       - name: Clean Up Actions Tools Cache
@@ -46,6 +43,16 @@ jobs:
         with:
           path: './static'
 
+  deploy-pages:
+    name: Deploy GitHub Pages
+    needs: build-pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
