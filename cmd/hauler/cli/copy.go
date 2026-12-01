@@ -432,39 +432,21 @@ func isMissingManifest(err error) bool {
 
 // appendCopyAudit records one audit entry, shared between the single-copy and --all-tags paths.
 func appendCopyAudit(ctx context.Context, ro *flags.CliRootOpts, src, dst, digest string, o *flags.ImageCopyOpts) {
-	l := log.FromContext(ctx)
-
-	if ro.AuditLevel == "none" {
-		l.Debugf("generated audit id of [none]")
-		return
-	}
-
-	e := audit.Entry{
+	audit.Write(ctx, ro, nil, audit.Entry{
 		Command:   "copy",
 		Args:      []string{src, dst},
 		Type:      "image",
 		Reference: dst,
 		Digest:    digest,
-	}
-	if ro.AuditLevel == "verbose" {
-		sys := audit.BuildSystem()
-		g := audit.BuildGlobal(ro, nil)
-		e.System = &sys
-		e.Global = &g
-		e.Flags = map[string]any{
-			"insecure-skip-tls-verify":         o.InsecureSkipTLSVerify,
-			"plain-http":                       o.PlainHTTP,
-			"ca-file":                          o.CaFile,
-			"platform":                         o.Platform,
-			"all-tags":                         o.AllTags,
-			"no-clobber":                       o.NoClobber,
-			"exclude-extras":                   o.ExcludeExtras,
-			"jobs":                             o.Jobs,
-			"allow-nondistributable-artifacts": o.AllowNondistributableArtifacts,
-		}
-	}
-	if err := audit.Append(ro.HaulerDir, e); err != nil {
-		l.Warnf("failed to write audit entry: %v", err)
-	}
-	l.Debugf("generated audit id of [%s]", audit.ID())
+	}, map[string]any{
+		"insecure-skip-tls-verify":         o.InsecureSkipTLSVerify,
+		"plain-http":                       o.PlainHTTP,
+		"ca-file":                          o.CaFile,
+		"platform":                         o.Platform,
+		"all-tags":                         o.AllTags,
+		"no-clobber":                       o.NoClobber,
+		"exclude-extras":                   o.ExcludeExtras,
+		"jobs":                             o.Jobs,
+		"allow-nondistributable-artifacts": o.AllowNondistributableArtifacts,
+	})
 }
