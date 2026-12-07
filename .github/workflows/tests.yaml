@@ -470,7 +470,7 @@ jobs:
           hauler store info --type rpm | grep 'hauler-test-1.0-1.noarch.rpm'
           hauler store info --type deb | grep "hauler-test_1.0-1_${DEB_ARCH}.deb"
           hauler store info --type file | grep 'hauler-test-1.0-1.noarch.rpm'
-          ! hauler store info --type rpm | grep -q "hauler-test_1.0-1_${DEB_ARCH}.deb"
+          ! hauler store info --type rpm | grep -q "hauler-test_1.0-1_${DEB_ARCH}.deb" || exit 1
           # verify via fileserver with generated repodata
           hauler store serve fileserver --port 8000 --directory repodata-fileserver --generate-repodata &
           until curl -sf http://localhost:8000/rpms/repodata/repomd.xml; do : ; done
@@ -478,7 +478,7 @@ jobs:
           PRIMARY=$(curl -sf http://localhost:8000/rpms/repodata/repomd.xml | grep -o 'repodata/[0-9a-f]*-primary.xml.gz')
           FILELISTS=$(curl -sf http://localhost:8000/rpms/repodata/repomd.xml | grep -o 'repodata/[0-9a-f]*-filelists.xml.gz')
           curl -sf "http://localhost:8000/rpms/${PRIMARY}" | gunzip | grep '<name>hauler-test</name>'
-          ! curl -sf "http://localhost:8000/rpms/${PRIMARY}" | gunzip | grep 'rpmlib('
+          ! curl -sf "http://localhost:8000/rpms/${PRIMARY}" | gunzip | grep 'rpmlib(' || exit 1
           curl -sf "http://localhost:8000/rpms/${FILELISTS}" | gunzip | grep 'name="hauler-test"'
           curl -sf http://localhost:8000/rpms/hauler-test-1.0-1.noarch.rpm -o /dev/null
           curl -sf http://localhost:8000/debs/dists/stable/Release | grep "Architectures: ${DEB_ARCH}"

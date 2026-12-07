@@ -228,7 +228,7 @@ func GenerateRPMRepo(ctx context.Context, dir string) (int, error) {
 		}
 		pkg, err := buildRPMPackage(filepath.Join(dir, e.Name()), e.Name())
 		if err != nil {
-			log.FromContext(ctx).Warnf("failed to read rpm package [%s]: %v... skipping", e.Name(), err)
+			log.FromContext(ctx).Warnf("failed to read rpm package [%s]: %v... skipping...", e.Name(), err)
 			continue
 		}
 		pkgs = append(pkgs, *pkg)

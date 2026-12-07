@@ -37,7 +37,7 @@ func GenerateDebRepo(ctx context.Context, repoDir, suite string, pkgDirs ...stri
 			filename := path.Join(pkgDir, e.Name())
 			stanza, err := buildDebStanza(filepath.Join(repoDir, filepath.FromSlash(filename)), filename)
 			if err != nil {
-				log.FromContext(ctx).Warnf("failed to read deb package [%s]: %v... skipping", filename, err)
+				log.FromContext(ctx).Warnf("failed to read deb package [%s]: %v... skipping...", filename, err)
 				continue
 			}
 			byArch[stanza.arch] = append(byArch[stanza.arch], stanza)

@@ -255,7 +255,7 @@ func ServeFilesCmd(ctx context.Context, o *flags.ServeFilesOpts, s *store.Layout
 		Store:     s.Root,
 		Command:   "store serve fileserver",
 		Reference: serverAddr(f),
-	}, map[string]any{"basic-auth": o.BasicAuth != "", "tls": o.TLSCert != "" && o.TLSKey != ""})
+	}, map[string]any{"basic-auth": o.BasicAuth != "", "tls": o.TLSCert != "" && o.TLSKey != "", "generate-repodata": o.GenerateRepodata})
 
 	if o.TLSCert != "" && o.TLSKey != "" {
 		l.Infof("starting file server with tls on port [%d]", o.Port)
@@ -388,7 +388,7 @@ func prepareRepodata(ctx context.Context, s *store.Layout, rootDir string) error
 	for _, title := range titles {
 		dest, repo, err := repodata.PackagePath(title)
 		if err != nil {
-			l.Warnf("skipping package [%s]: %v", title, err)
+			l.Warnf("failed to move package [%s]: %v... skipping...", title, err)
 			continue
 		}
 		src := filepath.Join(rootDir, filepath.FromSlash(title))
@@ -398,11 +398,12 @@ func prepareRepodata(ctx context.Context, s *store.Layout, rootDir string) error
 		}
 		if err := os.Rename(src, dst); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
-				l.Warnf("skipping package [%s]... not found in the fileserver directory", title)
+				l.Warnf("failed to move package [%s]... not found in the fileserver directory... skipping...", title)
 				continue
 			}
 			return fmt.Errorf("failed to move package [%s]: %w", title, err)
 		}
+		removeEmptyParents(rootDir, filepath.Dir(src))
 
 		if repodata.PackageType(title) == "rpm" {
 			rpmRepos[repo] = true
@@ -416,6 +417,10 @@ func prepareRepodata(ctx context.Context, s *store.Layout, rootDir string) error
 		if err != nil {
 			return fmt.Errorf("failed to generate rpm repodata for [%s]: %w", repo, err)
 		}
+		if count == 0 {
+			l.Warnf("no readable rpm packages in [%s]... skipping repodata...", repo)
+			continue
+		}
 		l.Infof("generated rpm repodata for [%d] package(s) in [%s]", count, repo)
 	}
 	for _, suite := range slices.Sorted(maps.Keys(debSuites)) {
@@ -423,10 +428,28 @@ func prepareRepodata(ctx context.Context, s *store.Layout, rootDir string) error
 		if err != nil {
 			return fmt.Errorf("failed to generate deb repodata for suite [%s]: %w", suite, err)
 		}
+		if count == 0 {
+			l.Warnf("no readable deb packages in [debs] suite [%s]... skipping repodata...", suite)
+			continue
+		}
 		l.Infof("generated deb repodata for [%d] package(s) in [debs] suite [%s]", count, suite)
 	}
 
 	return nil
+}
+
+// removeEmptyParents removes the folders a moved package left empty, stopping at the first one that isn't empty or at rootDir
+func removeEmptyParents(rootDir, dir string) {
+	for {
+		rel, err := filepath.Rel(rootDir, dir)
+		if err != nil || rel == "." || !filepath.IsLocal(rel) {
+			return
+		}
+		if err := os.Remove(dir); err != nil {
+			return
+		}
+		dir = filepath.Dir(dir)
+	}
 }
 
 // packageTitles lists the rpm and deb files in the store by the path the fileserver copy writes them to, using the same type check as store info.

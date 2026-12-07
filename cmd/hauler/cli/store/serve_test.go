@@ -315,3 +315,71 @@ func TestPackageTitles(t *testing.T) {
 		t.Errorf("packageTitles = %s, want %s", got, want)
 	}
 }
+
+// TestPrepareRepodata verifies packages move into rpms/ and debs/ by folder, reserved and non package files stay put, emptied folders are removed, unreadable packages write no metadata, and a rerun succeeds.
+func TestPrepareRepodata(t *testing.T) {
+	ctx := newTestContext(t)
+	s := newTestStore(t)
+	rso := defaultRootOpts(s.Root)
+	ro := defaultCliOpts()
+
+	for _, f := range []v1.File{
+		{Path: seedFileInHTTPServer(t, "x.rpm", "rpm"), Name: "el9/x.rpm"},
+		{Path: seedFileInHTTPServer(t, "x.deb", "deb")},
+		{Path: seedFileInHTTPServer(t, "y.deb", "deb"), Name: "a/b/y.deb"},
+		{Path: seedFileInHTTPServer(t, "z.rpm", "rpm"), Name: "repodata/z.rpm"},
+		{Path: seedFileInHTTPServer(t, "w.deb", "deb"), Name: "dists/w.deb"},
+		{Path: seedFileInHTTPServer(t, "notes.txt", "notes"), Name: "el9/notes.txt"},
+	} {
+		if err := storeFile(ctx, s, f, ro, rso); err != nil {
+			t.Fatalf("storeFile %s: %v", f.Path, err)
+		}
+	}
+
+	root := t.TempDir()
+	for run := 1; run <= 2; run++ {
+		// serve fileserver copies the store into the directory on every start, then prepares the repodata
+		if err := CopyCmd(ctx, &flags.CopyOpts{StoreRootOpts: &flags.StoreRootOpts{}}, s, "directory://"+root, withoutAudit(ro)); err != nil {
+			t.Fatalf("run %d CopyCmd: %v", run, err)
+		}
+		if err := prepareRepodata(ctx, s, root); err != nil {
+			t.Fatalf("run %d prepareRepodata: %v", run, err)
+		}
+
+		for _, p := range []string{"rpms/el9/x.rpm", "debs/x.deb", "debs/a/b/y.deb", "repodata/z.rpm", "dists/w.deb", "el9/notes.txt"} {
+			if _, err := os.Stat(filepath.Join(root, p)); err != nil {
+				t.Errorf("run %d: expected [%s]: %v", run, p, err)
+			}
+		}
+		for _, p := range []string{"el9/x.rpm", "x.deb", "a", "rpms/el9/repodata", "debs/dists"} {
+			if _, err := os.Stat(filepath.Join(root, p)); !os.IsNotExist(err) {
+				t.Errorf("run %d: expected [%s] to be gone, got %v", run, p, err)
+			}
+		}
+	}
+}
+
+func TestRemoveEmptyParents(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "a", "b", "c"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "a", "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	removeEmptyParents(root, filepath.Join(root, "a", "b", "c"))
+	if _, err := os.Stat(filepath.Join(root, "a", "b")); !os.IsNotExist(err) {
+		t.Errorf("expected a/b to be removed, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "a", "keep.txt")); err != nil {
+		t.Errorf("expected a/keep.txt to stay: %v", err)
+	}
+
+	// never removes rootDir or anything outside it
+	removeEmptyParents(root, root)
+	removeEmptyParents(filepath.Join(root, "a"), filepath.Dir(root))
+	if _, err := os.Stat(root); err != nil {
+		t.Errorf("expected rootDir to stay: %v", err)
+	}
+}
