@@ -268,12 +268,33 @@ jobs:
           # verify hauler copy via the same registry (registry to registry)
           hauler copy --help
           hauler copy localhost:5002/custom-path/busybox:latest localhost:5002/copy/busybox:latest --plain-http
-          # verify hauler copy via --platform
+          # verify hauler copy via --platform writes a single platform manifest
           hauler copy localhost:5002/custom-path/busybox:latest localhost:5002/copy/busybox:amd64 --plain-http --platform linux/amd64
+          curl -sf -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' http://localhost:5002/v2/copy/busybox/manifests/amd64 | jq -e 'has("layers")'
           # verify hauler copy failure with --no-clobber on an existing tag
           ! hauler copy localhost:5002/custom-path/busybox:latest localhost:5002/copy/busybox:latest --plain-http --no-clobber || exit 1
-          # verify hauler copy via --all-tags with --no-clobber
-          hauler copy localhost:5002/custom-path/busybox localhost:5002/copy/busybox --plain-http --all-tags --no-clobber
+          # verify hauler copy via --all-tags with --no-clobber copies new tags and keeps existing ones
+          hauler copy localhost:5002/custom-path/nginx:1.25-alpine localhost:5002/copy/busybox-nc:latest --plain-http
+          hauler copy localhost:5002/custom-path/busybox localhost:5002/copy/busybox-nc --plain-http --all-tags --no-clobber -j 2
+          curl -sf http://localhost:5002/v2/copy/busybox-nc/tags/list | jq -e '.tags | index("stable")'
+          NC_DIGEST=$(curl -sfI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' http://localhost:5002/v2/copy/busybox-nc/manifests/latest | grep -i docker-content-digest)
+          NGINX_DIGEST=$(curl -sfI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' http://localhost:5002/v2/custom-path/nginx/manifests/1.25-alpine | grep -i docker-content-digest)
+          [ "$NC_DIGEST" = "$NGINX_DIGEST" ]
+          # verify hauler copy keeps the source tag when the destination has none
+          hauler copy localhost:5002/custom-path/busybox:stable localhost:5002/copy/busybox-notag --plain-http
+          curl -sf http://localhost:5002/v2/copy/busybox-notag/tags/list | jq -e '.tags == ["stable"]'
+          # verify hauler copy rejects invalid flags before copying
+          ! hauler copy localhost:5002/custom-path/busybox:latest localhost:5002/copy/busybox:bad --plain-http --platform linux || exit 1
+          ! hauler copy localhost:5002/custom-path/busybox:latest localhost:5002/copy/busybox:bad --plain-http --platform linux/amd64,linux/arm64 || exit 1
+          ! hauler copy localhost:5002/custom-path/busybox:latest localhost:5002/copy/busybox:bad --plain-http --concurrency 2 || exit 1
+          ! hauler copy localhost:5002/custom-path/busybox:latest localhost:5002/copy/busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --plain-http --platform linux/amd64 || exit 1
+          # verify hauler copy via --plain-http on a hostname that does not fall back to http on its own
+          echo "127.0.0.1 hauler.test" | sudo tee -a /etc/hosts
+          ! hauler copy hauler.test:5002/custom-path/busybox:latest hauler.test:5002/copy/busybox:plain -r 1 || exit 1
+          hauler copy hauler.test:5002/custom-path/busybox:latest hauler.test:5002/copy/busybox:plain --plain-http
+          # verify hauler copy from a public https registry to a plain http registry
+          hauler copy ghcr.io/hauler-dev/library/busybox:stable hauler.test:5002/copy/busybox:ghcr --plain-http
+          curl -sf http://localhost:5002/v2/copy/busybox/tags/list | jq -e '.tags | index("ghcr")'
           # verify hauler copy includes signatures and referrers by default
           hauler copy localhost:5002/hauler-dev/cosign-test-classic:latest localhost:5002/copy/cosign-test-classic:latest --plain-http
           curl -sf http://localhost:5002/v2/copy/cosign-test-classic/tags/list | grep '\.sig'

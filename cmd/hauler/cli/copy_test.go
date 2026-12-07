@@ -2,9 +2,13 @@ package cli
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -183,7 +187,7 @@ func TestCopyImageCmdAllTags(t *testing.T) {
 			want[tag] = seedCopyTag(t, src, "app", tag)
 		}
 
-		o := &flags.ImageCopyOpts{PlainHTTP: true, AllTags: true, Jobs: 2}
+		o := &flags.ImageCopyOpts{PlainHTTP: true, AllTags: true, Concurrency: 2}
 		if err := CopyImageCmd(context.Background(), o, src+"/app", dst+"/app", ro); err != nil {
 			t.Fatalf("CopyImageCmd: %v", err)
 		}
@@ -211,7 +215,7 @@ func TestCopyImageCmdAllTags(t *testing.T) {
 		wantV2 := seedCopyTag(t, src, "app", "v2")
 		existing := seedCopyTag(t, dst, "app", "v1")
 
-		o := &flags.ImageCopyOpts{PlainHTTP: true, AllTags: true, NoClobber: true, Jobs: 2}
+		o := &flags.ImageCopyOpts{PlainHTTP: true, AllTags: true, NoClobber: true, Concurrency: 2}
 		if err := CopyImageCmd(context.Background(), o, src+"/app", dst+"/app", ro); err != nil {
 			t.Fatalf("CopyImageCmd: %v", err)
 		}
@@ -229,38 +233,215 @@ func TestCopyImageCmdBadPlatformFailsFast(t *testing.T) {
 	dst := newCopyTestRegistry(t)
 	seedCopyTag(t, src, "app", "v1")
 
-	o := &flags.ImageCopyOpts{PlainHTTP: true, Platform: "linux/amd64/v8/extra"}
-	start := time.Now()
-	err := CopyImageCmd(context.Background(), o, src+"/app:v1", dst+"/app:v1", &flags.CliRootOpts{AuditLevel: "none"})
-	if err == nil || !strings.Contains(err.Error(), "failed to parse platform") {
-		t.Fatalf("expected a platform parse error, got %v", err)
+	for p, want := range map[string]string{
+		"linux":                   "expected os/arch",
+		"/amd64":                  "expected os/arch",
+		"linux/":                  "expected os/arch",
+		"linux/amd64/v8/extra":    "expected os/arch",
+		"linux/amd64,linux/arm64": "only one platform is supported",
+	} {
+		o := &flags.ImageCopyOpts{PlainHTTP: true, Platform: p}
+		start := time.Now()
+		err := CopyImageCmd(context.Background(), o, src+"/app:v1", dst+"/app:v1", &flags.CliRootOpts{AuditLevel: "none"})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("--platform [%s]: expected an error containing [%s], got %v", p, want, err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Errorf("--platform [%s] took %s... it should fail before any retry", p, elapsed)
+		}
 	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Errorf("bad --platform took %s... it should fail before any retry", elapsed)
+	if got := copyTagDigest(t, dst, "app", "v1"); got != "" {
+		t.Errorf("expected nothing copied, got %s", got)
 	}
 }
 
-func TestCopyCmdJobsValidation(t *testing.T) {
+// runCopyCmd runs hauler copy through cobra so PreRunE flag and env var handling is exercised
+func runCopyCmd(args ...string) error {
+	root := &cobra.Command{Use: "hauler"}
+	addCopy(root, &flags.CliRootOpts{AuditLevel: "none"})
+	root.SetArgs(append([]string{"copy"}, args...))
+	root.SilenceUsage = true
+	root.SilenceErrors = true
+	return root.Execute()
+}
+
+func TestCopyCmdConcurrencyValidation(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
+		env  string
 		want string
 	}{
-		{[]string{"--jobs", "2"}, "--jobs requires --all-tags"},
-		{[]string{"--all-tags", "--jobs", "0"}, "invalid --jobs [0]"},
+		{[]string{"--concurrency", "2"}, "", "--concurrency requires --all-tags"},
+		{[]string{"-j", "2"}, "", "--concurrency requires --all-tags"},
+		{[]string{"--all-tags", "--concurrency", "0"}, "", "--concurrency must be >= 1"},
+		{[]string{"--all-tags"}, "abc", "invalid HAULER_CONCURRENCY"},
+		{[]string{"--all-tags"}, "0", "HAULER_CONCURRENCY must be >= 1"},
 	} {
-		root := &cobra.Command{Use: "hauler"}
-		addCopy(root, &flags.CliRootOpts{AuditLevel: "none"})
-		root.SetArgs(append([]string{"copy", "src/a", "dst/a"}, tc.args...))
-		root.SilenceUsage = true
-		root.SilenceErrors = true
-		err := root.Execute()
+		t.Setenv("HAULER_CONCURRENCY", tc.env)
+		err := runCopyCmd(append([]string{"src/a", "dst/a"}, tc.args...)...)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("args %v: expected error containing [%s], got %v", tc.args, tc.want, err)
+			t.Errorf("args %v env [%s]: expected error containing [%s], got %v", tc.args, tc.env, tc.want, err)
+		}
+	}
+
+	// a bad HAULER_CONCURRENCY never breaks a single copy
+	src := newCopyTestRegistry(t)
+	dst := newCopyTestRegistry(t)
+	want := seedCopyTag(t, src, "app", "v1")
+	t.Setenv("HAULER_CONCURRENCY", "abc")
+	if err := runCopyCmd(src+"/app:v1", dst+"/app:v1", "--plain-http"); err != nil {
+		t.Fatalf("single copy with a bad HAULER_CONCURRENCY: %v", err)
+	}
+	if got := copyTagDigest(t, dst, "app", "v1"); got != want {
+		t.Errorf("destination digest = %s, want %s", got, want)
+	}
+}
+
+// newCopyTLSRegistry starts an in-memory https registry and returns its host:port and the path to its CA certificate
+func newCopyTLSRegistry(t *testing.T) (string, string) {
+	t.Helper()
+	srv := httptest.NewTLSServer(registry.New())
+	t.Cleanup(srv.Close)
+	ca := filepath.Join(t.TempDir(), "ca.crt")
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(ca, pemBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimPrefix(srv.URL, "https://"), ca
+}
+
+func TestCopyCmdTLSFlagsAndEnvVars(t *testing.T) {
+	src := newCopyTestRegistry(t)
+	want := seedCopyTag(t, src, "app", "v1")
+	dst, ca := newCopyTLSRegistry(t)
+	badCA := filepath.Join(t.TempDir(), "bad.crt")
+	if err := os.WriteFile(badCA, []byte("not a certificate"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, tc := range []struct {
+		name string
+		args []string
+		env  map[string]string
+		ok   bool
+	}{
+		{name: "untrusted certificate fails"},
+		{name: "--ca-file", args: []string{"--ca-file", ca}, ok: true},
+		{name: "--insecure-skip-tls-verify", args: []string{"--insecure-skip-tls-verify"}, ok: true},
+		{name: "CA_FILE", env: map[string]string{"CA_FILE": ca}, ok: true},
+		{name: "INSECURE_SKIP_TLS_VERIFY", env: map[string]string{"INSECURE_SKIP_TLS_VERIFY": "true"}, ok: true},
+		{name: "explicit --insecure-skip-tls-verify=false wins over the env var", args: []string{"--insecure-skip-tls-verify=false"}, env: map[string]string{"INSECURE_SKIP_TLS_VERIFY": "true"}},
+		{name: "invalid --ca-file fails", args: []string{"--ca-file", badCA}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CA_FILE", "")
+			t.Setenv("INSECURE_SKIP_TLS_VERIFY", "")
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			tag := fmt.Sprintf("v%d", i)
+			err := runCopyCmd(append([]string{src + "/app:v1", dst + "/app:" + tag, "-r", "1"}, tc.args...)...)
+			if tc.ok && err != nil {
+				t.Fatalf("expected the copy to succeed, got %v", err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatal("expected the copy to fail")
+			}
+			if tc.ok {
+				ref, _ := name.NewTag(dst + "/app:" + tag)
+				tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+				desc, err := remote.Head(ref, remote.WithTransport(tr))
+				if err != nil || desc.Digest.String() != want {
+					t.Errorf("destination = %v (%v), want %s", desc, err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestCopyNameOptsPlainHTTP(t *testing.T) {
+	// ggcr already falls back to http for localhost and private addresses, so a public style hostname is what --plain-http changes
+	for plain, want := range map[bool]string{true: "http", false: "https"} {
+		ref, err := name.ParseReference("hauler.test:5000/app:v1", copyNameOpts(&flags.ImageCopyOpts{PlainHTTP: plain})...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ref.Context().Registry.Scheme(); got != want {
+			t.Errorf("--plain-http=%v: scheme = %s, want %s", plain, got, want)
 		}
 	}
 }
 
-// newExtrasTestRegistry starts an in-memory registry with or without the referrers api and returns its host:port
+func TestParseCopyRefs(t *testing.T) {
+	hex := strings.Repeat("a", 64)
+	for _, tc := range []struct{ src, dst, want string }{
+		{"reg.example.com/app:v1", "reg2.example.com/app", "reg2.example.com/app:v1"},
+		{"reg.example.com/app", "reg2.example.com/app", "reg2.example.com/app:latest"},
+		{"reg.example.com/app@sha256:" + hex, "reg2.example.com/app", "reg2.example.com/app@sha256:" + hex},
+		{"reg.example.com/app:v1", "localhost:5000/app", "localhost:5000/app:v1"},
+		{"reg.example.com/app:v1", "reg2.example.com/app:v2", "reg2.example.com/app:v2"},
+		{"reg.example.com/app:v1", "reg2.example.com/app@sha256:" + hex, "reg2.example.com/app@sha256:" + hex},
+	} {
+		_, dst, err := parseCopyRefs(tc.src, tc.dst, nil)
+		if err != nil {
+			t.Errorf("parseCopyRefs(%s, %s): %v", tc.src, tc.dst, err)
+			continue
+		}
+		if dst.Name() != tc.want {
+			t.Errorf("parseCopyRefs(%s, %s) = %s, want %s", tc.src, tc.dst, dst.Name(), tc.want)
+		}
+	}
+}
+
+func TestCopyImageCmdDestinationWithoutTag(t *testing.T) {
+	src := newCopyTestRegistry(t)
+	dst := newCopyTestRegistry(t)
+	want := seedCopyTag(t, src, "app", "v1")
+	o := &flags.ImageCopyOpts{PlainHTTP: true}
+	if err := CopyImageCmd(context.Background(), o, src+"/app:v1", dst+"/app", &flags.CliRootOpts{AuditLevel: "none"}); err != nil {
+		t.Fatalf("CopyImageCmd: %v", err)
+	}
+	if got := copyTagDigest(t, dst, "app", "v1"); got != want {
+		t.Errorf("destination app:v1 = %s, want %s", got, want)
+	}
+	if got := copyTagDigest(t, dst, "app", "latest"); got != "" {
+		t.Errorf("expected no app:latest at the destination, got %s", got)
+	}
+}
+
+func TestCopyImageCmdDigestDestinationWithPlatformFails(t *testing.T) {
+	src := newCopyTestRegistry(t)
+	dst := newCopyTestRegistry(t)
+	seedCopyTag(t, src, "app", "v1")
+	o := &flags.ImageCopyOpts{PlainHTTP: true, Platform: "linux/amd64"}
+	err := CopyImageCmd(context.Background(), o, src+"/app:v1", dst+"/app@sha256:"+strings.Repeat("a", 64), &flags.CliRootOpts{AuditLevel: "none"})
+	if err == nil || !strings.Contains(err.Error(), "--platform cannot be used with a digest destination") {
+		t.Fatalf("expected a digest destination error, got %v", err)
+	}
+}
+
+func TestCopyImageCmdIgnoreErrors(t *testing.T) {
+	src := newCopyTestRegistry(t)
+	dst := newCopyTestRegistry(t)
+	o := &flags.ImageCopyOpts{PlainHTTP: true, Retries: 1}
+	if err := CopyImageCmd(context.Background(), o, src+"/missing:v1", dst+"/missing:v1", &flags.CliRootOpts{AuditLevel: "none"}); err == nil {
+		t.Fatal("expected a missing source to fail without --ignore-errors")
+	}
+	if err := CopyImageCmd(context.Background(), o, src+"/missing:v1", dst+"/missing:v1", &flags.CliRootOpts{AuditLevel: "none", IgnoreErrors: true}); err != nil {
+		t.Fatalf("expected --ignore-errors to skip a failed copy, got %v", err)
+	}
+}
+
+func TestCopyImageCmdNoClobberCheckErrorIsWrapped(t *testing.T) {
+	src := newCopyTestRegistry(t)
+	seedCopyTag(t, src, "app", "v1")
+	o := &flags.ImageCopyOpts{PlainHTTP: true, NoClobber: true, Retries: 1}
+	err := CopyImageCmd(context.Background(), o, src+"/app:v1", "127.0.0.1:1/app:v1", &flags.CliRootOpts{AuditLevel: "none"})
+	if err == nil || !strings.Contains(err.Error(), "failed to check destination tag [127.0.0.1:1/app:v1]") {
+		t.Fatalf("expected a wrapped destination check error, got %v", err)
+	}
+}
+
 func newExtrasTestRegistry(t *testing.T, referrersAPI bool) string {
 	t.Helper()
 	srv := httptest.NewServer(registry.New(registry.WithReferrersSupport(referrersAPI)))
@@ -347,7 +528,7 @@ func TestCopyImageCmdExtras(t *testing.T) {
 
 			t.Run(mode+" copies extras", func(t *testing.T) {
 				dst := newExtrasTestRegistry(t, referrersAPI)
-				o := &flags.ImageCopyOpts{PlainHTTP: true, AllTags: allTags, Jobs: 2}
+				o := &flags.ImageCopyOpts{PlainHTTP: true, AllTags: allTags, Concurrency: 2}
 				if err := CopyImageCmd(context.Background(), o, srcArg, dstArg(dst), ro); err != nil {
 					t.Fatalf("CopyImageCmd (referrersAPI=%t allTags=%t): %v", referrersAPI, allTags, err)
 				}
@@ -361,7 +542,7 @@ func TestCopyImageCmdExtras(t *testing.T) {
 
 			t.Run(mode+" exclude-extras skips them", func(t *testing.T) {
 				dst := newExtrasTestRegistry(t, referrersAPI)
-				o := &flags.ImageCopyOpts{PlainHTTP: true, AllTags: allTags, Jobs: 2, ExcludeExtras: true}
+				o := &flags.ImageCopyOpts{PlainHTTP: true, AllTags: allTags, Concurrency: 2, ExcludeExtras: true}
 				if err := CopyImageCmd(context.Background(), o, srcArg, dstArg(dst), ro); err != nil {
 					t.Fatalf("CopyImageCmd (referrersAPI=%t allTags=%t): %v", referrersAPI, allTags, err)
 				}
@@ -445,5 +626,29 @@ func TestCopyImageCmdPlatformExtras(t *testing.T) {
 	}
 	if got := copyTagDigest(t, dst, "app", strings.ReplaceAll(idxDigest.String(), ":", "-")+".sig"); got != "" {
 		t.Error("expected the index's .sig to be left behind with --platform")
+	}
+}
+
+func TestCopyImageCmdNoClobberKeepsExistingExtras(t *testing.T) {
+	src := newExtrasTestRegistry(t, false)
+	dst := newExtrasTestRegistry(t, false)
+	sigTag, sigDigest, _, _ := seedSignedIndex(t, src, "app", "v1")
+	existing := seedCopyTag(t, dst, "app", sigTag)
+
+	o := &flags.ImageCopyOpts{PlainHTTP: true, NoClobber: true}
+	if err := CopyImageCmd(context.Background(), o, src+"/app:v1", dst+"/app:v1", &flags.CliRootOpts{AuditLevel: "none"}); err != nil {
+		t.Fatalf("CopyImageCmd: %v", err)
+	}
+	if got := copyTagDigest(t, dst, "app", sigTag); got != existing {
+		t.Errorf("destination [%s] = %s, want untouched %s", sigTag, got, existing)
+	}
+
+	// without --no-clobber the source signature replaces it
+	o.NoClobber = false
+	if err := CopyImageCmd(context.Background(), o, src+"/app:v1", dst+"/app:v1", &flags.CliRootOpts{AuditLevel: "none"}); err != nil {
+		t.Fatalf("CopyImageCmd: %v", err)
+	}
+	if got := copyTagDigest(t, dst, "app", sigTag); got != sigDigest.String() {
+		t.Errorf("destination [%s] = %s, want %s", sigTag, got, sigDigest)
 	}
 }

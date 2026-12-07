@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -20,6 +21,7 @@ import (
 
 	"hauler.dev/go/hauler/v2/internal/flags"
 	"hauler.dev/go/hauler/v2/pkg/audit"
+	"hauler.dev/go/hauler/v2/pkg/consts"
 	"hauler.dev/go/hauler/v2/pkg/content"
 	"hauler.dev/go/hauler/v2/pkg/log"
 	"hauler.dev/go/hauler/v2/pkg/retry"
@@ -54,12 +56,25 @@ func addCopy(parent *cobra.Command, ro *flags.CliRootOpts) {
   hauler copy busybox:latest registry.example.com/busybox:latest --exclude-extras`,
 		Args: cobra.ExactArgs(2),
 		PreRunE: func(cmd *cobra.Command, args []string) error {
-			// --jobs requires --all-tags
-			if cmd.Flags().Changed("jobs") && !o.AllTags {
-				return fmt.Errorf("--jobs requires --all-tags")
+			// Check for ca-file & insecure-skip-tls-verify env variables
+			if o.CaFile == "" {
+				o.CaFile = os.Getenv(consts.CaFile)
 			}
-			if o.Jobs < 1 {
-				return fmt.Errorf("invalid --jobs [%d]... must be at least 1", o.Jobs)
+			// env var only applies when the flag wasn't set, so an explicit --insecure-skip-tls-verify=false still wins
+			if !cmd.Flags().Changed("insecure-skip-tls-verify") && os.Getenv(consts.InsecureSkipTLSVerify) == "true" {
+				o.InsecureSkipTLSVerify = true
+			}
+
+			// --concurrency requires --all-tags... HAULER_CONCURRENCY is only read with --all-tags so a global env var never breaks a single copy
+			if cmd.Flags().Changed("concurrency") && !o.AllTags {
+				return fmt.Errorf("--concurrency requires --all-tags")
+			}
+			if o.AllTags {
+				n, err := flags.ResolveConcurrency(cmd.Flags().Changed("concurrency"), o.Concurrency)
+				if err != nil {
+					return err
+				}
+				o.Concurrency = n
 			}
 			return nil
 		},
@@ -95,17 +110,14 @@ func CopyImageCmd(ctx context.Context, o *flags.ImageCopyOpts, src, dst string, 
 		opts = append(opts, remote.WithNondistributable)
 	}
 
-	var nameOpts []gname.Option
-	if o.PlainHTTP {
-		nameOpts = append(nameOpts, gname.Insecure)
-	}
+	nameOpts := copyNameOpts(o)
 
 	// parsed once up front so a bad --platform fails fast instead of retrying
 	var platform *gv1.Platform
 	if o.Platform != "" {
-		platform, err = gv1.ParsePlatform(o.Platform)
+		platform, err = flags.ParsePlatform(o.Platform)
 		if err != nil {
-			return fmt.Errorf("failed to parse platform [%s]: %w", o.Platform, err)
+			return err
 		}
 	}
 
@@ -113,50 +125,93 @@ func CopyImageCmd(ctx context.Context, o *flags.ImageCopyOpts, src, dst string, 
 		return copyRepository(ctx, o, src, dst, platform, opts, nameOpts, rso, ro)
 	}
 
-	srcRef, err := gname.ParseReference(src, nameOpts...)
+	srcRef, dstRef, err := parseCopyRefs(src, dst, nameOpts)
 	if err != nil {
-		return fmt.Errorf("failed to parse source reference [%s]: %w", src, err)
-	}
-	dstRef, err := gname.ParseReference(dst, nameOpts...)
-	if err != nil {
-		return fmt.Errorf("failed to parse destination reference [%s]: %w", dst, err)
+		return err
 	}
 
+	// copying one platform changes the digest, so it can never land at a digest destination
+	if _, ok := dstRef.(gname.Digest); ok && platform != nil {
+		return fmt.Errorf("--platform cannot be used with a digest destination [%s]... copying one platform changes the digest... use a tag destination instead", dstRef.Name())
+	}
+
+	ignoreErrors := flags.ShouldIgnoreErrors(ro)
+
 	if o.NoClobber {
-		existing, err := existingTagDigest(dstRef, opts)
+		var existing string
+		err := retry.Operation(ctx, rso, ro, func() error {
+			d, err := existingTagDigest(dstRef, opts)
+			existing = d
+			return err
+		})
 		if err != nil {
+			if ignoreErrors {
+				l.Warnf("unable to copy [%s] to [%s]: %v... skipping...", srcRef.Name(), dstRef.Name(), err)
+				return nil
+			}
 			return err
 		}
 		if existing != "" {
-			return fmt.Errorf("tag [%s] already exists with digest [%s]... not overwriting due to --no-clobber", dstRef, existing)
+			return fmt.Errorf("tag [%s] already exists with digest [%s]... not overwriting due to --no-clobber", dstRef.Name(), existing)
 		}
 	}
 
-	l.Infof("copying [%s] to [%s]", src, dst)
+	l.Infof("copying [%s] to [%s]", srcRef.Name(), dstRef.Name())
 
 	start := time.Now()
 	var digest string
 	var extras int
 	err = retry.Operation(ctx, rso, ro, func() error {
-		d, n, copyErr := copyWithExtras(srcRef, dstRef, platform, o.ExcludeExtras, opts)
+		d, n, copyErr := copyWithExtras(ctx, srcRef, dstRef, platform, o.ExcludeExtras, o.NoClobber, opts)
 		if copyErr == nil {
 			digest, extras = d, n
 		}
 		return copyErr
 	})
 	if err != nil {
-		l.Errorf("unable to copy [%s] to [%s]: %v", src, dst, err)
+		if ignoreErrors {
+			l.Warnf("unable to copy [%s] to [%s]: %v... skipping...", srcRef.Name(), dstRef.Name(), err)
+			return nil
+		}
+		l.Errorf("unable to copy [%s] to [%s]: %v", srcRef.Name(), dstRef.Name(), err)
 		return err
 	}
 
-	appendCopyAudit(ctx, ro, src, dst, digest, o)
+	appendCopyAudit(ctx, ro, src, dst, dstRef.Name(), digest, o)
 
-	l.Infof("✓ copied [%s] to [%s] with %d extra(s) (%.1fs)", src, dst, extras, time.Since(start).Seconds())
+	l.Infof("✓ copied [%s] to [%s] with %d extra(s) (%.1fs)", srcRef.Name(), dstRef.Name(), extras, time.Since(start).Seconds())
 
 	return nil
 }
 
-// copyRepository mirrors crane's CopyRepository, copying every tag from src to dst concurrently, up to o.Jobs at a time.
+// copyNameOpts returns the reference options for both ends... --plain-http lets a registry fall back to http
+func copyNameOpts(o *flags.ImageCopyOpts) []gname.Option {
+	if o.PlainHTTP {
+		return []gname.Option{gname.Insecure}
+	}
+	return nil
+}
+
+// parseCopyRefs parses src and dst... a dst with no tag or digest keeps the source tag or digest, the same as store add image --rewrite
+func parseCopyRefs(src, dst string, nameOpts []gname.Option) (gname.Reference, gname.Reference, error) {
+	srcRef, err := gname.ParseReference(src, nameOpts...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to parse source reference [%s]: %w", src, err)
+	}
+	if repo, err := gname.NewRepository(dst, nameOpts...); err == nil {
+		if d, ok := srcRef.(gname.Digest); ok {
+			return srcRef, repo.Digest(d.DigestStr()), nil
+		}
+		return srcRef, repo.Tag(srcRef.Identifier()), nil
+	}
+	dstRef, err := gname.ParseReference(dst, nameOpts...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to parse destination reference [%s]: %w", dst, err)
+	}
+	return srcRef, dstRef, nil
+}
+
+// copyRepository mirrors crane's CopyRepository, copying every tag from src to dst concurrently, up to o.Concurrency at a time.
 func copyRepository(ctx context.Context, o *flags.ImageCopyOpts, src, dst string, platform *gv1.Platform, opts []remote.Option, nameOpts []gname.Option, rso *flags.StoreRootOpts, ro *flags.CliRootOpts) error {
 	l := log.FromContext(ctx)
 
@@ -169,17 +224,31 @@ func copyRepository(ctx context.Context, o *flags.ImageCopyOpts, src, dst string
 		return fmt.Errorf("failed to parse destination repository [%s]: %w", dst, err)
 	}
 
-	tags, err := remote.List(srcRepo, opts...)
-	if err != nil {
-		return fmt.Errorf("failed to list tags for [%s]: %w", src, err)
+	var tags []string
+	if err := retry.Operation(ctx, rso, ro, func() error {
+		t, err := remote.List(srcRepo, opts...)
+		if err != nil {
+			return fmt.Errorf("failed to list tags for [%s]: %w", src, err)
+		}
+		tags = t
+		return nil
+	}); err != nil {
+		return err
 	}
 
 	// Snapshotted once up front, same as crane; a concurrent push at the destination between here and a tag's copy is an accepted race, not one hauler closes any better than crane does.
 	skip := map[string]bool{}
 	if o.NoClobber {
-		have, err := remote.List(dstRepo, opts...)
-		if err != nil && !isNotFoundStatus(err) {
-			return fmt.Errorf("failed to list tags for [%s]: %w", dst, err)
+		var have []string
+		if err := retry.Operation(ctx, rso, ro, func() error {
+			t, err := remote.List(dstRepo, opts...)
+			if err != nil && !isNotFoundStatus(err) {
+				return fmt.Errorf("failed to list tags for [%s]: %w", dst, err)
+			}
+			have = t
+			return nil
+		}); err != nil {
+			return err
 		}
 		for _, t := range have {
 			skip[t] = true
@@ -193,7 +262,7 @@ func copyRepository(ctx context.Context, o *flags.ImageCopyOpts, src, dst string
 	var copied, extras, skipped, failed atomic.Int64
 
 	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(o.Jobs)
+	g.SetLimit(o.Concurrency)
 
 	// Rebinds each per-tag remote call to gctx instead of opts' outer ctx, so a sibling's failure aborts in-flight calls promptly.
 	tagOpts := append(append([]remote.Option{}, opts...), remote.WithContext(gctx))
@@ -226,7 +295,7 @@ func copyRepository(ctx context.Context, o *flags.ImageCopyOpts, src, dst string
 			var digest string
 			var n int
 			copyErr := retry.Operation(gctx, rso, ro, func() error {
-				d, c, err := copyWithExtras(srcRef, dstRef, platform, o.ExcludeExtras, tagOpts)
+				d, c, err := copyWithExtras(gctx, srcRef, dstRef, platform, o.ExcludeExtras, o.NoClobber, tagOpts)
 				if err == nil {
 					digest, n = d, c
 				}
@@ -242,7 +311,7 @@ func copyRepository(ctx context.Context, o *flags.ImageCopyOpts, src, dst string
 			}
 
 			l.Debugf("✓ copied [%s] to [%s]", tagSrc, tagDst)
-			appendCopyAudit(gctx, ro, tagSrc, tagDst, digest, o)
+			appendCopyAudit(gctx, ro, tagSrc, tagDst, dstRef.Name(), digest, o)
 			copied.Add(1)
 			extras.Add(int64(n))
 			return nil
@@ -263,7 +332,7 @@ func copyRepository(ctx context.Context, o *flags.ImageCopyOpts, src, dst string
 var extrasTag = regexp.MustCompile(`^sha256-[0-9a-f]{64}(\.sig|\.att|\.sbom)?$`)
 
 // copyWithExtras copies srcRef to dstRef, then its signatures, attestations, sboms, and referrers unless excludeExtras is set
-func copyWithExtras(srcRef, dstRef gname.Reference, platform *gv1.Platform, excludeExtras bool, opts []remote.Option) (string, int, error) {
+func copyWithExtras(ctx context.Context, srcRef, dstRef gname.Reference, platform *gv1.Platform, excludeExtras, noClobber bool, opts []remote.Option) (string, int, error) {
 	digest, subjects, err := copyOnce(srcRef, dstRef, platform, opts)
 	if err != nil || excludeExtras {
 		return digest, 0, err
@@ -272,7 +341,7 @@ func copyWithExtras(srcRef, dstRef gname.Reference, platform *gv1.Platform, excl
 	n := 0
 	copied := map[string]bool{}
 	for _, subject := range subjects {
-		c, err := copyExtras(srcRef.Context(), dstRef.Context(), subject, copied, opts)
+		c, err := copyExtras(ctx, srcRef.Context(), dstRef.Context(), subject, copied, noClobber, opts)
 		n += c
 		if err != nil {
 			return digest, n, err
@@ -281,8 +350,8 @@ func copyWithExtras(srcRef, dstRef gname.Reference, platform *gv1.Platform, excl
 	return digest, n, nil
 }
 
-// copyExtras copies the cosign tag artifacts and oci referrers of one subject digest, skipping any already in copied
-func copyExtras(srcRepo, dstRepo gname.Repository, subject gv1.Hash, copied map[string]bool, opts []remote.Option) (int, error) {
+// copyExtras copies the cosign tag artifacts and oci referrers of one subject digest, skipping any already in copied and, with noClobber, any cosign tag already at dstRepo
+func copyExtras(ctx context.Context, srcRepo, dstRepo gname.Repository, subject gv1.Hash, copied map[string]bool, noClobber bool, opts []remote.Option) (int, error) {
 	n := 0
 	prefix := strings.ReplaceAll(subject.String(), ":", "-")
 	for _, ext := range []string{".sig", ".att", ".sbom"} {
@@ -293,6 +362,16 @@ func copyExtras(srcRepo, dstRepo gname.Repository, subject gv1.Hash, copied map[
 				continue
 			}
 			return n, fmt.Errorf("failed to fetch [%s] for [%s]: %w", tag, subject, err)
+		}
+		if noClobber {
+			existing, err := existingTagDigest(dstRepo.Tag(tag), opts)
+			if err != nil {
+				return n, err
+			}
+			if existing != "" {
+				log.FromContext(ctx).Debugf("tag [%s] already exists at [%s]... skipping due to --no-clobber...", tag, dstRepo.Name())
+				continue
+			}
 		}
 		d, _, err := writeDescriptor(desc, dstRepo.Tag(tag), opts)
 		if err != nil {
@@ -399,7 +478,7 @@ func existingTagDigest(dstRef gname.Reference, opts []remote.Option) (string, er
 		if isNotFoundStatus(err) {
 			return "", nil
 		}
-		return "", err
+		return "", fmt.Errorf("failed to check destination tag [%s]: %w", tag.Name(), err)
 	}
 	return desc.Digest.String(), nil
 }
@@ -431,12 +510,12 @@ func isMissingManifest(err error) bool {
 }
 
 // appendCopyAudit records one audit entry, shared between the single-copy and --all-tags paths.
-func appendCopyAudit(ctx context.Context, ro *flags.CliRootOpts, src, dst, digest string, o *flags.ImageCopyOpts) {
+func appendCopyAudit(ctx context.Context, ro *flags.CliRootOpts, src, dst, ref, digest string, o *flags.ImageCopyOpts) {
 	audit.Write(ctx, ro, nil, audit.Entry{
 		Command:   "copy",
 		Args:      []string{src, dst},
 		Type:      "image",
-		Reference: dst,
+		Reference: ref,
 		Digest:    digest,
 	}, map[string]any{
 		"insecure-skip-tls-verify":         o.InsecureSkipTLSVerify,
@@ -446,7 +525,7 @@ func appendCopyAudit(ctx context.Context, ro *flags.CliRootOpts, src, dst, diges
 		"all-tags":                         o.AllTags,
 		"no-clobber":                       o.NoClobber,
 		"exclude-extras":                   o.ExcludeExtras,
-		"jobs":                             o.Jobs,
+		"concurrency":                      o.Concurrency,
 		"allow-nondistributable-artifacts": o.AllowNondistributableArtifacts,
 	})
 }

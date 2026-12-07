@@ -2,7 +2,6 @@ package flags
 
 import (
 	"fmt"
-	"runtime"
 
 	"github.com/spf13/cobra"
 	"hauler.dev/go/hauler/v2/pkg/consts"
@@ -17,7 +16,7 @@ type ImageCopyOpts struct {
 	Platform                       string
 	AllTags                        bool
 	NoClobber                      bool
-	Jobs                           int
+	Concurrency                    int
 	AllowNondistributableArtifacts bool
 	ExcludeExtras                  bool
 }
@@ -32,7 +31,7 @@ func (o *ImageCopyOpts) AddFlags(cmd *cobra.Command) {
 	f.StringVarP(&o.Platform, "platform", "p", "", "(Optional) Specify the platform of the image... i.e. linux/amd64 (defaults to all)")
 	f.BoolVar(&o.AllTags, "all-tags", false, "(Optional) Copy all tags from the source repository to the destination")
 	f.BoolVar(&o.NoClobber, "no-clobber", false, "(Optional) Avoid overwriting existing tags at the destination")
-	f.IntVar(&o.Jobs, "jobs", runtime.GOMAXPROCS(0), "(Optional) Maximum number of concurrent copies (requires --all-tags)")
+	f.IntVarP(&o.Concurrency, "concurrency", "j", consts.DefaultConcurrency, "(Optional) Maximum number of tags to copy concurrently with --all-tags (1 = serial; also via HAULER_CONCURRENCY, explicit flag wins)")
 	f.BoolVar(&o.ExcludeExtras, "exclude-extras", false, "(Optional) Exclude cosign signatures, attestations, SBOMs, and OCI referrers when copying the image")
 	f.BoolVar(&o.AllowNondistributableArtifacts, "allow-nondistributable-artifacts", false, "(Optional) Allow pushing non-distributable (foreign) layers")
 }
