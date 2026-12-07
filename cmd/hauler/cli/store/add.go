@@ -1407,7 +1407,13 @@ func fetchChart(ctx context.Context, s *store.Layout, j chartJob, tempRoot strin
 
 	log.BaseFromContext(ctx).Debugf("adding chart [%s] to the store", displayName)
 
-	chrt, err := chart.NewChart(j.cfg.Name, j.opts.ChartOpts)
+	// The chart download runs under the --retries budget, same as the store write below.
+	var chrt *chart.Chart
+	err := retry.Operation(ctx, rso, ro, func() error {
+		var fetchErr error
+		chrt, fetchErr = chart.NewChart(j.cfg.Name, j.opts.ChartOpts)
+		return fetchErr
+	})
 	if err != nil {
 		return nil, nil, err
 	}

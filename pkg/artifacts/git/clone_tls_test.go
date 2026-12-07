@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -107,5 +108,23 @@ func TestInstallGitHTTPClientClientCertUsesCaFile(t *testing.T) {
 	}
 	if err := probeGitHTTPS(t, url); !errors.Is(err, transport.ErrRepositoryNotFound) {
 		t.Fatalf("insecure did not skip verification: %v", err)
+	}
+}
+
+// Every clone must install its own https client, so an insecure clone never leaves verification off for the next repo.
+func TestCloneDoesNotReuseAnotherRepoTLSSettings(t *testing.T) {
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	defer srv.Close()
+	t.Cleanup(func() { gitclient.InstallProtocol("https", githttp.DefaultClient) })
+	url := srv.URL + "/repo.git"
+
+	insecure := &Git{ctx: context.Background(), auth: cloneAuth{insecureSkipTLSVerify: true}}
+	if _, _, err := insecure.clone(url); !errors.Is(err, transport.ErrRepositoryNotFound) {
+		t.Fatalf("control failed: the insecure clone did not skip verification: %v", err)
+	}
+
+	plain := &Git{ctx: context.Background()}
+	if _, _, err := plain.clone(url); err == nil || errors.Is(err, transport.ErrRepositoryNotFound) {
+		t.Fatalf("a clone without tls options reused the previous insecure client: %v", err)
 	}
 }

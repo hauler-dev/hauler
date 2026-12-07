@@ -76,6 +76,7 @@ func NewRegistryHTTPClient(host string, opts RegistryOptions) *http.Client {
 		// Replaced by instrumentation or a test harness.
 		transport = &http.Transport{}
 	}
+	withHealthChecks(transport)
 	if opts.Insecure {
 		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	} else if opts.RootCAs != nil {

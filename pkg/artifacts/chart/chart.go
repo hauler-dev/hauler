@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	goname "github.com/google/go-containerregistry/pkg/name"
@@ -339,6 +340,11 @@ func newDefaultRegistryClient(plainHTTP bool) (*registry.Client, error) {
 	if plainHTTP {
 		opts = append(opts, registry.ClientOptPlainHTTP())
 	}
+	httpClient, err := cachedRegistryHTTPClient(registryClientKey{})
+	if err != nil {
+		return nil, err
+	}
+	opts = append(opts, registry.ClientOptHTTPClient(httpClient))
 
 	// create a new registry client
 	registryClient, err := registry.NewClient(opts...)
@@ -353,9 +359,9 @@ func newDefaultRegistryClient(plainHTTP bool) (*registry.Client, error) {
 // delegated to helm's internal/tlsutil package, which is not importable outside the helm
 // module), so the TLS config construction is inlined here to match its prior behavior.
 func newRegistryClientWithTLS(certFile, keyFile, caFile string, insecureSkipTLSverify bool) (*registry.Client, error) {
-	tlsConf, err := newTLSConfig(certFile, keyFile, caFile, insecureSkipTLSverify)
+	httpClient, err := cachedRegistryHTTPClient(registryClientKey{certFile: certFile, keyFile: keyFile, caFile: caFile, insecure: insecureSkipTLSverify})
 	if err != nil {
-		return nil, fmt.Errorf("can't create TLS config for client: %w", err)
+		return nil, err
 	}
 
 	registryClient, err := registry.NewClient(
@@ -363,17 +369,65 @@ func newRegistryClientWithTLS(certFile, keyFile, caFile string, insecureSkipTLSv
 		registry.ClientOptEnableCache(true),
 		registry.ClientOptWriter(io.Discard),
 		registry.ClientOptCredentialsFile(settings.RegistryConfig),
-		registry.ClientOptHTTPClient(&http.Client{
-			Transport: &http.Transport{
-				TLSClientConfig: tlsConf,
-				Proxy:           http.ProxyFromEnvironment,
-			},
-		}),
+		registry.ClientOptHTTPClient(httpClient),
 	)
 	if err != nil {
 		return nil, err
 	}
 	return registryClient, nil
+}
+
+// registryClientKey is the TLS setting a cached OCI chart HTTP client was built for, all empty for the default client.
+type registryClientKey struct {
+	certFile string
+	keyFile  string
+	caFile   string
+	insecure bool
+}
+
+// registryHTTPClients caches one OCI chart HTTP client per TLS setting, so every chart with the same setting shares one connection pool.
+var registryHTTPClients sync.Map
+
+// cachedRegistryHTTPClient returns the OCI chart HTTP client for key, building it on first use and caching only a success.
+func cachedRegistryHTTPClient(key registryClientKey) (*http.Client, error) {
+	if c, ok := registryHTTPClients.Load(key); ok {
+		return c.(*http.Client), nil
+	}
+
+	var tlsConf *tls.Config
+	if key != (registryClientKey{}) {
+		conf, err := newTLSConfig(key.certFile, key.keyFile, key.caFile, key.insecure)
+		if err != nil {
+			return nil, fmt.Errorf("can't create TLS config for client: %w", err)
+		}
+		tlsConf = conf
+	}
+	c, err := newRegistryHTTPClient(tlsConf)
+	if err != nil {
+		return nil, err
+	}
+
+	cached, _ := registryHTTPClients.LoadOrStore(key, c)
+	return cached.(*http.Client), nil
+}
+
+// newRegistryHTTPClient puts helm's retrying registry transport on top of a hauler transport with the HTTP/2 health checks.
+func newRegistryHTTPClient(tlsConf *tls.Config) (*http.Client, error) {
+	tr, err := content.NewTransport()
+	if err != nil {
+		return nil, err
+	}
+	if tlsConf != nil {
+		tr.TLSClientConfig = tlsConf
+	}
+
+	rt := registry.NewTransport(false)
+	if settings.Debug {
+		rt.Base = &registry.LoggingTransport{RoundTripper: tr}
+	} else {
+		rt.Base = tr
+	}
+	return &http.Client{Transport: rt}, nil
 }
 
 // newTLSConfig constructs a *tls.Config from the given cert/key/CA files, mirroring the
