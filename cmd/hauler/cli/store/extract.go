@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -95,15 +94,31 @@ func isContainerImageManifest(m ocispec.Manifest) bool {
 func ExtractCmd(ctx context.Context, o *flags.ExtractOpts, s *store.Layout, ref string, ro *flags.CliRootOpts) error {
 	l := log.FromContext(ctx)
 
+	// parsed once up front so a bad --platform fails fast
+	var platform *gv1.Platform
+	if o.Platform != "" {
+		p, err := flags.ParsePlatform(o.Platform)
+		if err != nil {
+			return err
+		}
+		platform = p
+	}
+
 	r, err := reference.Parse(ref)
 	if err != nil {
 		return err
 	}
 
-	// use the repository from the context and the identifier from the reference
-	repo := r.Context().RepositoryStr() + ":" + r.Identifier()
+	// use the repository from the context and the identifier from the reference... digests are stored as repo@sha256:...
+	sep := ":"
+	if _, ok := r.(goname.Digest); ok {
+		sep = "@"
+	}
+	repo := r.Context().RepositoryStr() + sep + r.Identifier()
 
 	found := false
+	images := 0
+	written := map[string]string{}
 	var extracted []string
 	if err := s.Walk(func(reference string, desc ocispec.Descriptor) error {
 		if !strings.Contains(reference, repo) {
@@ -158,7 +173,13 @@ func ExtractCmd(ctx context.Context, o *flags.ExtractOpts, s *store.Layout, ref 
 
 		// Container images are written as a docker load compatible tar with one platform
 		if isContainerImageManifest(m) {
-			return extractImageTar(ctx, o, s, desc.Annotations[ocispec.AnnotationRefName], desc)
+			images++
+			imgDigest, err := extractImageTar(ctx, o, s, platform, desc, written)
+			if err != nil {
+				return err
+			}
+			extracted = append(extracted, imgDigest)
+			return nil
 		}
 
 		mapperStore, err := mapper.FromManifest(m, o.DestinationDir)
@@ -182,6 +203,9 @@ func ExtractCmd(ctx context.Context, o *flags.ExtractOpts, s *store.Layout, ref 
 	if !found {
 		return fmt.Errorf("reference [%s] not found in store (hint: use `hauler store info` to list store contents)", ref)
 	}
+	if platform != nil && images == 0 {
+		l.Warnf("--platform is ignored for [%s]... it only applies to container images", ref)
+	}
 
 	audit.Write(ctx, ro, o.StoreRootOpts, audit.Entry{
 		StoreID:   s.StoreID,
@@ -189,80 +213,92 @@ func ExtractCmd(ctx context.Context, o *flags.ExtractOpts, s *store.Layout, ref 
 		Command:   "store extract",
 		Reference: ref,
 		Artifacts: sortedDigests(extracted),
-	}, map[string]any{"output": o.DestinationDir})
+	}, map[string]any{"output": o.DestinationDir, "platform": o.Platform})
 
 	return nil
 }
 
-// extractImageTar writes one platform of a container image in the store to a docker load compatible tar
-func extractImageTar(ctx context.Context, o *flags.ExtractOpts, s *store.Layout, ref string, desc ocispec.Descriptor) error {
+// extractImageTar writes one platform of a container image in the store to a docker load compatible tar and returns the written image digest
+func extractImageTar(ctx context.Context, o *flags.ExtractOpts, s *store.Layout, platform *gv1.Platform, desc ocispec.Descriptor, written map[string]string) (string, error) {
 	l := log.FromContext(ctx)
+	ref := desc.Annotations[ocispec.AnnotationRefName]
 
 	p, err := layout.FromPath(s.Root)
 	if err != nil {
-		return fmt.Errorf("failed to open store [%s]: %w", s.Root, err)
+		return "", fmt.Errorf("failed to open store [%s]: %w", s.Root, err)
 	}
 	root, err := p.ImageIndex()
 	if err != nil {
-		return fmt.Errorf("failed to read store index: %w", err)
+		return "", fmt.Errorf("failed to read store index: %w", err)
 	}
 	h, err := gv1.NewHash(desc.Digest.String())
 	if err != nil {
-		return fmt.Errorf("failed to parse digest [%s]: %w", desc.Digest, err)
+		return "", fmt.Errorf("failed to parse digest [%s]: %w", desc.Digest, err)
 	}
 
 	var img gv1.Image
 	if isIndexMediaType(desc.MediaType) {
-		platformStr := o.Platform
-		if platformStr == "" {
-			platformStr = "linux/" + runtime.GOARCH
-			l.Infof("no --platform for multi-platform image [%s]... defaulting to [%s]", ref, platformStr)
-		}
-		platform, err := parseImagePlatform(platformStr)
-		if err != nil {
-			return err
+		want, hint := platform, ""
+		if want == nil {
+			want = &gv1.Platform{OS: "linux", Architecture: runtime.GOARCH}
+			hint = "... use --platform to select one"
+			l.Infof("no --platform for multi-platform image [%s]... defaulting to [%s]", ref, want)
 		}
 		idx, err := root.ImageIndex(h)
 		if err != nil {
-			return fmt.Errorf("failed to read image index [%s]: %w", ref, err)
+			return "", fmt.Errorf("failed to read image index [%s]: %w", ref, err)
 		}
 		var available []string
-		img, err = selectPlatformImage(idx, *platform, &available)
+		img, err = selectPlatformImage(idx, *want, &available)
 		if err != nil {
-			return fmt.Errorf("failed to select platform for [%s]: %w", ref, err)
+			return "", fmt.Errorf("failed to select platform for [%s]: %w", ref, err)
 		}
 		if img == nil {
-			return fmt.Errorf("image [%s] has no platform matching [%s]... available platform(s) [%s]", ref, platformStr, strings.Join(available, ", "))
+			return "", fmt.Errorf("image [%s] has no platform matching [%s]... available platform(s) [%s]%s", ref, want, strings.Join(available, ", "), hint)
 		}
 	} else {
 		img, err = root.Image(h)
 		if err != nil {
-			return fmt.Errorf("failed to read image [%s]: %w", ref, err)
+			return "", fmt.Errorf("failed to read image [%s]: %w", ref, err)
 		}
-		if o.Platform != "" {
-			if err := checkImagePlatform(img, o.Platform); err != nil {
-				return fmt.Errorf("image [%s]: %w", ref, err)
+		if platform != nil {
+			if err := checkImagePlatform(img, ref, *platform); err != nil {
+				return "", err
 			}
 		}
 	}
 
-	tagRef, err := imageTarRef(ref, desc)
+	name := imageFullName(ref, desc)
+	tagRef, err := imageTarRef(name)
 	if err != nil {
-		return fmt.Errorf("failed to parse image name [%s]: %w", ref, err)
+		return "", fmt.Errorf("failed to parse image name [%s]: %w", name, err)
 	}
+
+	out := filepath.Join(o.DestinationDir, imageTarName(name))
+	if prev, ok := written[out]; ok {
+		return "", fmt.Errorf("images [%s] and [%s] both extract to [%s]... use a more specific reference", prev, ref, out)
+	}
+	written[out] = ref
 
 	if o.DestinationDir != "" {
 		if err := os.MkdirAll(o.DestinationDir, 0o755); err != nil {
-			return fmt.Errorf("failed to create output directory [%s]: %w", o.DestinationDir, err)
+			return "", fmt.Errorf("failed to create output directory [%s]: %w", o.DestinationDir, err)
 		}
 	}
-	out := filepath.Join(o.DestinationDir, imageTarName(ref))
 	if err := tarball.WriteToFile(out, tagRef, img); err != nil {
-		return fmt.Errorf("failed to write image tar [%s]: %w", out, err)
+		return "", fmt.Errorf("failed to write image tar [%s]: %w", out, err)
 	}
 
-	l.Infof("extracted image [%s] to [%s]", ref, out)
-	return nil
+	imgDigest, err := img.Digest()
+	if err != nil {
+		return "", fmt.Errorf("failed to read image digest [%s]: %w", ref, err)
+	}
+	plat := "unknown"
+	if cf, err := img.ConfigFile(); err == nil && cf.Platform() != nil {
+		plat = cf.Platform().String()
+	}
+	l.Infof("extracted image [%s] for platform [%s] to [%s]", ref, plat, out)
+	return imgDigest.String(), nil
 }
 
 // selectPlatformImage returns the first image in idx (or a nested index) matching want, or nil when none match
@@ -288,7 +324,7 @@ func selectPlatformImage(idx gv1.ImageIndex, want gv1.Platform, available *[]str
 				continue
 			}
 			*available = append(*available, d.Platform.String())
-			if d.Platform.Satisfies(want) {
+			if platformMatches(*d.Platform, want) {
 				return idx.Image(d.Digest)
 			}
 		}
@@ -297,39 +333,35 @@ func selectPlatformImage(idx gv1.ImageIndex, want gv1.Platform, available *[]str
 }
 
 // checkImagePlatform fails when a single-platform image doesn't match the requested platform
-func checkImagePlatform(img gv1.Image, platformStr string) error {
-	want, err := parseImagePlatform(platformStr)
-	if err != nil {
-		return err
-	}
+func checkImagePlatform(img gv1.Image, ref string, want gv1.Platform) error {
 	cf, err := img.ConfigFile()
 	if err != nil {
-		return fmt.Errorf("failed to read image config: %w", err)
+		return fmt.Errorf("failed to read image config [%s]: %w", ref, err)
 	}
-	if got := cf.Platform(); got != nil && !got.Satisfies(*want) {
-		return fmt.Errorf("platform [%s] does not match --platform [%s]", got, platformStr)
+	if got := cf.Platform(); got != nil && !platformMatches(*got, want) {
+		return fmt.Errorf("image [%s] has platform [%s]... does not match --platform [%s]", ref, got, &want)
 	}
 	return nil
 }
 
-// parseImagePlatform requires os/arch[/variant] like the rest of hauler, since an empty os or arch would match any image
-func parseImagePlatform(platformStr string) (*gv1.Platform, error) {
-	p, err := gv1.ParsePlatform(platformStr)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse platform [%s]: %w", platformStr, err)
+// platformMatches treats arm64 with no variant as arm64/v8, since many images leave the variant unset
+func platformMatches(got, want gv1.Platform) bool {
+	if got.Architecture == "arm64" && got.Variant == "" {
+		got.Variant = "v8"
 	}
-	if p.OS == "" || p.Architecture == "" {
-		return nil, fmt.Errorf("invalid --platform [%s]... expected os/arch[/variant] (i.e. linux/amd64)", platformStr)
-	}
-	return p, nil
+	return got.Satisfies(want)
 }
 
-// imageTarRef returns the name docker load tags the image with, preferring the registry qualified containerd name
-func imageTarRef(ref string, desc ocispec.Descriptor) (goname.Reference, error) {
-	name := ref
+// imageFullName returns the registry qualified containerd name of an image, falling back to its store ref
+func imageFullName(ref string, desc ocispec.Descriptor) string {
 	if n := desc.Annotations[consts.ContainerdImageNameKey]; n != "" {
-		name = reference.NormalizeContainerd(n)
+		return reference.NormalizeContainerd(n)
 	}
+	return ref
+}
+
+// imageTarRef returns the name docker load tags the image with, keeping the tag of a repo:tag@sha256 name
+func imageTarRef(name string) (goname.Reference, error) {
 	r, err := goname.ParseReference(name)
 	if err != nil {
 		return nil, err
@@ -342,14 +374,12 @@ func imageTarRef(ref string, desc ocispec.Descriptor) (goname.Reference, error) 
 	return r, nil
 }
 
-// imageTarName builds the tar filename from a store ref (i.e. hauler-dev/library/busybox:stable becomes busybox_stable.tar)
-func imageTarName(ref string) string {
-	repo, ident := ref, ""
-	if at := strings.Index(repo, "@"); at != -1 {
-		repo, ident = repo[:at], strings.ReplaceAll(repo[at+1:], ":", "-")
-	}
-	if c := strings.LastIndex(repo, ":"); c != -1 {
-		repo, ident = repo[:c], repo[c+1:]
-	}
-	return path.Base(repo) + "_" + ident + ".tar"
+// imageTarName builds the tar filename from the full image name with every character that is not a letter or number as _ (i.e. ghcr.io/hauler-dev/library/busybox:stable becomes ghcr_io_hauler_dev_library_busybox_stable.tar)
+func imageTarName(name string) string {
+	return strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return '_'
+	}, name) + ".tar"
 }

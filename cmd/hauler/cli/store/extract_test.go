@@ -442,8 +442,8 @@ func TestExtractCmd_ContainerImage_WritesTar(t *testing.T) {
 		t.Fatalf("ExtractCmd: %v", err)
 	}
 
-	assertOnlyEntries(t, destDir, "myimage_v1.tar")
-	got, tags := loadImageTar(t, filepath.Join(destDir, "myimage_v1.tar"))
+	assertOnlyEntries(t, destDir, imageTarName(ref))
+	got, tags := loadImageTar(t, filepath.Join(destDir, imageTarName(ref)))
 	assertSameImage(t, got, img)
 	if len(tags) != 1 || !strings.HasSuffix(tags[0], "/myapp/myimage:v1") {
 		t.Errorf("RepoTags = %v, want one tag ending in /myapp/myimage:v1", tags)
@@ -505,8 +505,8 @@ func TestExtractCmd_ContainerImageIndex_WritesTar(t *testing.T) {
 		if err := ExtractCmd(ctx, eo, s, "myapp/multiarch:v1", nil); err != nil {
 			t.Fatalf("ExtractCmd: %v", err)
 		}
-		assertOnlyEntries(t, destDir, "multiarch_v1.tar")
-		got, _ := loadImageTar(t, filepath.Join(destDir, "multiarch_v1.tar"))
+		assertOnlyEntries(t, destDir, imageTarName(ref))
+		got, _ := loadImageTar(t, filepath.Join(destDir, imageTarName(ref)))
 		assertSameImage(t, got, arm64Img)
 	})
 
@@ -522,7 +522,7 @@ func TestExtractCmd_ContainerImageIndex_WritesTar(t *testing.T) {
 		if err := ExtractCmd(ctx, eo, s, "myapp/multiarch:v1", nil); err != nil {
 			t.Fatalf("ExtractCmd: %v", err)
 		}
-		got, _ := loadImageTar(t, filepath.Join(destDir, "multiarch_v1.tar"))
+		got, _ := loadImageTar(t, filepath.Join(destDir, imageTarName(ref)))
 		assertSameImage(t, got, want)
 	})
 
@@ -586,22 +586,169 @@ func TestExtractCmd_ContainerImage_PlatformMismatchFails(t *testing.T) {
 	if err := ExtractCmd(ctx, eo, s, "myapp/amd64only:v1", nil); err != nil {
 		t.Fatalf("ExtractCmd with matching platform: %v", err)
 	}
-	assertOnlyEntries(t, destDir, "amd64only_v1.tar")
+	assertOnlyEntries(t, destDir, imageTarName(ref))
 }
 
 func TestImageTarName(t *testing.T) {
 	hex := strings.Repeat("a", 64)
 	tests := map[string]string{
-		"hauler-dev/library/busybox:stable":           "busybox_stable.tar",
-		"library/busybox:latest":                      "busybox_latest.tar",
-		"distroless/base@sha256:" + hex:               "base_sha256-" + hex + ".tar",
-		"myorg/app:v1@sha256:" + hex:                  "app_v1.tar",
-		"custom-path/nginx:1.25-alpine":               "nginx_1.25-alpine.tar",
-		"hauler-dev/kubewarden/audit-scanner:v1.35.0": "audit-scanner_v1.35.0.tar",
+		"ghcr.io/hauler-dev/library/busybox:stable":           "ghcr_io_hauler_dev_library_busybox_stable.tar",
+		"docker.io/library/busybox:latest":                    "docker_io_library_busybox_latest.tar",
+		"ghcr.io/hauler-dev/distroless/base@sha256:" + hex:    "ghcr_io_hauler_dev_distroless_base_sha256_" + hex + ".tar",
+		"custom-registry.io/custom-path/nginx:1.25-alpine":    "custom_registry_io_custom_path_nginx_1_25_alpine.tar",
+		"ghcr.io/hauler-dev/kubewarden/audit-scanner:v1.35.0": "ghcr_io_hauler_dev_kubewarden_audit_scanner_v1_35_0.tar",
+		"localhost:5000/myapp/myimage:v1":                     "localhost_5000_myapp_myimage_v1.tar",
 	}
 	for ref, want := range tests {
 		if got := imageTarName(ref); got != want {
 			t.Errorf("imageTarName(%q) = %q, want %q", ref, got, want)
+		}
+	}
+}
+
+// pushTestImage writes a single-platform image with the given config to ref and returns it
+func pushTestImage(t *testing.T, ref string, cfg *gcrv1.ConfigFile, rOpts []remote.Option) gcrv1.Image {
+	t.Helper()
+	img, err := mutate.ConfigFile(empty.Image, cfg)
+	if err != nil {
+		t.Fatalf("mutate.ConfigFile: %v", err)
+	}
+	tag, err := goname.NewTag(ref, goname.Insecure)
+	if err != nil {
+		t.Fatalf("goname.NewTag: %v", err)
+	}
+	if err := remote.Write(tag, img, rOpts...); err != nil {
+		t.Fatalf("remote.Write: %v", err)
+	}
+	return img
+}
+
+func TestExtractCmd_ImagesWithSameNameInDifferentRepos(t *testing.T) {
+	// one ref that substring matches two images writes a tar for each instead of one overwriting the other
+	ctx := newTestContext(t)
+	host, rOpts := newLocalhostRegistry(t)
+	s := newTestStore(t)
+	refs := []string{host + "/one/app:v1", host + "/xone/app:v1"}
+	for _, ref := range refs {
+		pushTestImage(t, ref, &gcrv1.ConfigFile{OS: "linux", Architecture: "amd64"}, rOpts)
+		if _, err := s.AddImage(ctx, ref, "", false, "", false, "", rOpts...); err != nil {
+			t.Fatalf("AddImage: %v", err)
+		}
+	}
+
+	destDir := t.TempDir()
+	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+	if err := ExtractCmd(ctx, eo, s, "one/app:v1", nil); err != nil {
+		t.Fatalf("ExtractCmd: %v", err)
+	}
+	assertOnlyEntries(t, destDir, imageTarName(refs[0]), imageTarName(refs[1]))
+}
+
+func TestExtractCmd_ImageTarNameCollisionFails(t *testing.T) {
+	// two images whose names flatten to the same tar fail instead of one silently replacing the other
+	ctx := newTestContext(t)
+	host, rOpts := newLocalhostRegistry(t)
+	s := newTestStore(t)
+	for _, ref := range []string{host + "/a-b/app:v1", host + "/a_b/app:v1"} {
+		pushTestImage(t, ref, &gcrv1.ConfigFile{OS: "linux", Architecture: "amd64"}, rOpts)
+		if _, err := s.AddImage(ctx, ref, "", false, "", false, "", rOpts...); err != nil {
+			t.Fatalf("AddImage: %v", err)
+		}
+	}
+
+	destDir := t.TempDir()
+	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+	if err := ExtractCmd(ctx, eo, s, "b/app:v1", nil); err == nil || !strings.Contains(err.Error(), "both extract to") {
+		t.Fatalf("expected a tar name collision error, got %v", err)
+	}
+	assertOnlyEntries(t, destDir, imageTarName(host+"/a_b/app:v1"))
+}
+
+func TestExtractCmd_ImageByDigest(t *testing.T) {
+	ctx := newTestContext(t)
+	host, rOpts := newLocalhostRegistry(t)
+	img := pushTestImage(t, host+"/myapp/pinned:v1", &gcrv1.ConfigFile{OS: "linux", Architecture: "amd64"}, rOpts)
+	dg, err := img.Digest()
+	if err != nil {
+		t.Fatalf("img.Digest: %v", err)
+	}
+	ref := host + "/myapp/pinned@" + dg.String()
+	s := newTestStore(t)
+	if _, err := s.AddImage(ctx, ref, "", false, "", false, "", rOpts...); err != nil {
+		t.Fatalf("AddImage: %v", err)
+	}
+
+	destDir := t.TempDir()
+	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+	if err := ExtractCmd(ctx, eo, s, "myapp/pinned@"+dg.String(), nil); err != nil {
+		t.Fatalf("ExtractCmd: %v", err)
+	}
+	assertOnlyEntries(t, destDir, imageTarName(ref))
+	got, _ := loadImageTar(t, filepath.Join(destDir, imageTarName(ref)))
+	assertSameImage(t, got, img)
+}
+
+func TestExtractCmd_PlatformValidatedBeforeExtracting(t *testing.T) {
+	// a bad --platform fails even when the ref is a file, and a valid one is ignored for files
+	ctx := newTestContext(t)
+	s := newTestStore(t)
+	url := seedFileInHTTPServer(t, "platform-file.txt", "platform file content")
+	if err := storeFile(ctx, s, v1.File{Path: url}, defaultCliOpts(), defaultRootOpts(s.Root)); err != nil {
+		t.Fatalf("storeFile: %v", err)
+	}
+
+	for p, want := range map[string]string{
+		"garbage":                 "expected os/arch",
+		"linux":                   "expected os/arch",
+		"linux/amd64,linux/arm64": "only one platform is supported",
+	} {
+		destDir := t.TempDir()
+		eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: p}
+		if err := ExtractCmd(ctx, eo, s, "hauler/platform-file.txt:latest", nil); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("--platform [%s]: expected an error containing %q, got %v", p, want, err)
+		}
+		assertOnlyEntries(t, destDir)
+	}
+
+	destDir := t.TempDir()
+	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64"}
+	if err := ExtractCmd(ctx, eo, s, "hauler/platform-file.txt:latest", nil); err != nil {
+		t.Fatalf("ExtractCmd with --platform on a file: %v", err)
+	}
+	assertOnlyEntries(t, destDir, "platform-file.txt")
+}
+
+func TestExtractCmd_Arm64WithoutVariantMatchesV8(t *testing.T) {
+	ctx := newTestContext(t)
+	host, rOpts := newLocalhostRegistry(t)
+	ref := host + "/myapp/arm64only:v1"
+	pushTestImage(t, ref, &gcrv1.ConfigFile{OS: "linux", Architecture: "arm64"}, rOpts)
+	s := newTestStore(t)
+	if _, err := s.AddImage(ctx, ref, "", false, "", false, "", rOpts...); err != nil {
+		t.Fatalf("AddImage: %v", err)
+	}
+
+	destDir := t.TempDir()
+	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64/v8"}
+	if err := ExtractCmd(ctx, eo, s, "myapp/arm64only:v1", nil); err != nil {
+		t.Fatalf("ExtractCmd: %v", err)
+	}
+	assertOnlyEntries(t, destDir, imageTarName(ref))
+}
+
+func TestPlatformMatches(t *testing.T) {
+	tests := []struct {
+		got, want gcrv1.Platform
+		match     bool
+	}{
+		{gcrv1.Platform{OS: "linux", Architecture: "arm64"}, gcrv1.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}, true},
+		{gcrv1.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}, gcrv1.Platform{OS: "linux", Architecture: "arm64"}, true},
+		{gcrv1.Platform{OS: "linux", Architecture: "arm", Variant: "v6"}, gcrv1.Platform{OS: "linux", Architecture: "arm", Variant: "v7"}, false},
+		{gcrv1.Platform{OS: "linux", Architecture: "amd64"}, gcrv1.Platform{OS: "linux", Architecture: "arm64"}, false},
+	}
+	for _, tt := range tests {
+		if got := platformMatches(tt.got, tt.want); got != tt.match {
+			t.Errorf("platformMatches(%s, %s) = %v, want %v", tt.got.String(), tt.want.String(), got, tt.match)
 		}
 	}
 }
