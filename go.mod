@@ -29,7 +29,7 @@ require (
 	github.com/sigstore/cosign/v3 v3.1.6
 	github.com/sigstore/sigstore v1.11.4
 	github.com/sirupsen/logrus v1.10.2
-	github.com/spf13/afero v1.16.0
+	github.com/spf13/afero v1.16.1
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/crypto v0.59.0
 	golang.org/x/mod v0.43.0
