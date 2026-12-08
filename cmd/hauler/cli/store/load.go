@@ -19,6 +19,7 @@ import (
 	"hauler.dev/go/hauler/v2/pkg/content"
 	"hauler.dev/go/hauler/v2/pkg/getter"
 	"hauler.dev/go/hauler/v2/pkg/log"
+	"hauler.dev/go/hauler/v2/pkg/retry"
 	"hauler.dev/go/hauler/v2/pkg/store"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -49,7 +50,7 @@ func LoadCmd(ctx context.Context, o *flags.LoadOpts, s *store.Layout, rso *flags
 	}
 	defer os.RemoveAll(stageDir)
 
-	fileNames, remoteOrigin, err := stageRemoteChunks(ctx, o.FileName, stageDir)
+	fileNames, remoteOrigin, err := stageRemoteChunks(ctx, o.FileName, stageDir, rso, ro)
 	if err != nil {
 		return err
 	}
@@ -60,7 +61,7 @@ func LoadCmd(ctx context.Context, o *flags.LoadOpts, s *store.Layout, rso *flags
 		resolved := resolveHaulPath(fileName)
 		wasRemote := strings.HasPrefix(fileName, "http://") || strings.HasPrefix(fileName, "https://") || remoteOrigin[fileName]
 		l.Infof("loading haul [%s] to [%s]", audit.SanitizeURL(resolved), o.StoreDir)
-		err := unarchiveLayoutTo(ctx, resolved, o.StoreDir, tempDir, ro, wasRemote)
+		err := unarchiveLayoutTo(ctx, resolved, o.StoreDir, tempDir, rso, ro, wasRemote)
 		if err != nil {
 			return err
 		}
@@ -90,7 +91,7 @@ func LoadCmd(ctx context.Context, o *flags.LoadOpts, s *store.Layout, rso *flags
 // loop doesn't process the same haul twice. remoteOrigin tracks which of
 // those returned paths actually came from a download, since the caller
 // needs that later to pick the right wording for a failure hint.
-func stageRemoteChunks(ctx context.Context, fileNames []string, stageDir string) ([]string, map[string]bool, error) {
+func stageRemoteChunks(ctx context.Context, fileNames []string, stageDir string, rso *flags.StoreRootOpts, ro *flags.CliRootOpts) ([]string, map[string]bool, error) {
 	added := map[string]bool{}
 	remoteOrigin := map[string]bool{}
 	var result []string
@@ -113,7 +114,7 @@ func stageRemoteChunks(ctx context.Context, fileNames []string, stageDir string)
 			continue
 		}
 
-		local, err := downloadHaul(ctx, fn, stageDir)
+		local, err := downloadHaul(ctx, fn, stageDir, rso, ro)
 		if err != nil {
 			log.FromContext(ctx).Warnf("failed to download chunk [%s]: %v... continuing...", audit.SanitizeURL(fn), err)
 			key, _ := archives.ChunkGroupKey(filepath.Base(parsedURL.Path))
@@ -140,19 +141,13 @@ func stageRemoteChunks(ctx context.Context, fileNames []string, stageDir string)
 	return result, remoteOrigin, nil
 }
 
-// downloadHaul fetches urlStr into destDir, using the server-provided
-// filename when available, and returns the local path it was saved to.
-func downloadHaul(ctx context.Context, urlStr, destDir string) (string, error) {
+// downloadHaul fetches urlStr into destDir under the --retries budget, naming it from the URL path, and returns the local path.
+func downloadHaul(ctx context.Context, urlStr, destDir string, rso *flags.StoreRootOpts, ro *flags.CliRootOpts) (string, error) {
 	h := getter.NewHttp(false, "")
 	parsedURL, err := url.Parse(urlStr)
 	if err != nil {
 		return "", err
 	}
-	rc, err := h.Open(ctx, parsedURL)
-	if err != nil {
-		return "", err
-	}
-	defer rc.Close()
 
 	// Name the file from the URL path alone, so a presigned URL's query string never ends up in the filename and breaks chunk grouping.
 	fileName := filepath.Base(parsedURL.Path)
@@ -161,28 +156,40 @@ func downloadHaul(ctx context.Context, urlStr, destDir string) (string, error) {
 	}
 	localPath := filepath.Join(destDir, fileName)
 
-	out, err := os.Create(localPath)
-	if err != nil {
-		return "", err
-	}
-	defer out.Close()
+	err = retry.Operation(ctx, rso, ro, func() error {
+		rc, err := h.Open(ctx, parsedURL)
+		if err != nil {
+			return err
+		}
+		defer rc.Close()
 
-	if _, err = io.Copy(out, rc); err != nil {
-		// Never leave a partial download behind where it could be picked up as a complete chunk.
-		out.Close()
-		os.Remove(localPath)
+		out, err := os.Create(localPath)
+		if err != nil {
+			return err
+		}
+		defer out.Close()
+
+		if _, err = io.Copy(out, rc); err != nil {
+			// Never leave a partial download behind where it could be picked up as a complete chunk.
+			out.Close()
+			os.Remove(localPath)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
 		return "", err
 	}
 	return localPath, nil
 }
 
 // accepts an archived OCI layout, extracts the contents to an existing OCI layout, and preserves the index
-func unarchiveLayoutTo(ctx context.Context, haulPath string, dest string, tempDir string, ro *flags.CliRootOpts, wasRemote bool) error {
+func unarchiveLayoutTo(ctx context.Context, haulPath string, dest string, tempDir string, rso *flags.StoreRootOpts, ro *flags.CliRootOpts, wasRemote bool) error {
 	l := log.FromContext(ctx)
 
 	if strings.HasPrefix(haulPath, "http://") || strings.HasPrefix(haulPath, "https://") {
 		l.Debugf("detected remote archive... starting download... [%s]", audit.SanitizeURL(haulPath))
-		local, err := downloadHaul(ctx, haulPath, tempDir)
+		local, err := downloadHaul(ctx, haulPath, tempDir, rso, ro)
 		if err != nil {
 			return err
 		}

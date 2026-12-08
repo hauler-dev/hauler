@@ -12,7 +12,6 @@ import (
 	gitclient "github.com/go-git/go-git/v5/plumbing/transport/client"
 	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 	gitssh "github.com/go-git/go-git/v5/plumbing/transport/ssh"
-	"github.com/google/go-containerregistry/pkg/v1/remote"
 
 	"hauler.dev/go/hauler/v2/pkg/audit"
 	"hauler.dev/go/hauler/v2/pkg/content"
@@ -76,11 +75,10 @@ func (g *Git) clone(url string) (string, func(), error) {
 	cleanup := func() { os.RemoveAll(dir) }
 
 	auth := g.auth
-	if auth.certFile != "" || auth.keyFile != "" || auth.caFile != "" || auth.insecureSkipTLSVerify {
-		if err := installGitHTTPClient(auth); err != nil {
-			cleanup()
-			return "", nil, err
-		}
+	// Install on every clone so one repo's TLS settings never carry over to the next.
+	if err := installGitHTTPClient(auth); err != nil {
+		cleanup()
+		return "", nil, err
 	}
 
 	opts := &gogit.CloneOptions{URL: url}
@@ -128,12 +126,11 @@ func installGitHTTPClient(auth cloneAuth) error {
 		return nil
 	}
 
-	// Always clone our own transport here, since content.BuildTransport can hand back the shared remote.DefaultTransport unmodified when neither caFile nor insecureSkipTLSVerify is set, and we're about to add a client cert to it.
-	base, ok := remote.DefaultTransport.(*http.Transport)
-	if !ok {
-		return fmt.Errorf("unexpected default transport type %T", remote.DefaultTransport)
+	// Always clone our own transport here, since content.BuildTransport can hand back the shared transport unmodified when neither caFile nor insecureSkipTLSVerify is set, and we're about to add a client cert to it.
+	tr, err := content.NewTransport()
+	if err != nil {
+		return err
 	}
-	tr := base.Clone()
 	if tr.TLSClientConfig == nil {
 		tr.TLSClientConfig = &tls.Config{}
 	} else {
