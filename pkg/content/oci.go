@@ -1020,6 +1020,65 @@ func (o *OCI) RemoveFromIndex(ref string) {
 	o.nameMap.Delete(ref)
 }
 
+// Descriptors returns a copy of every index descriptor for which match
+// returns true, with annotations deep-copied so callers can hold them across
+// later index changes.
+func (o *OCI) Descriptors(match func(ocispec.Descriptor) bool) ([]ocispec.Descriptor, error) {
+	o.lock()
+	defer o.mu.Unlock()
+
+	if err := o.loadIndexLocked(); err != nil {
+		return nil, err
+	}
+
+	var out []ocispec.Descriptor
+	o.nameMap.Range(func(_, value any) bool {
+		d := value.(ocispec.Descriptor)
+		if match(d) {
+			d.Annotations = maps.Clone(d.Annotations)
+			out = append(out, d)
+		}
+		return true
+	})
+	return out, nil
+}
+
+// The index is saved once, durably, and only when something was added.
+func (o *OCI) AddIndexIfAbsent(descs ...ocispec.Descriptor) (int, error) {
+	type entry struct {
+		key  string
+		desc ocispec.Descriptor
+	}
+	entries := make([]entry, 0, len(descs))
+	for _, d := range descs {
+		if _, ok := d.Annotations[ocispec.AnnotationRefName]; !ok {
+			return 0, fmt.Errorf("descriptor must contain a reference from the annotation: %s", ocispec.AnnotationRefName)
+		}
+		key, ok, err := nameMapKey(d.Annotations[ocispec.AnnotationRefName], d.Annotations[consts.KindAnnotationName])
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			d.Annotations = maps.Clone(d.Annotations)
+			entries = append(entries, entry{key: key, desc: d})
+		}
+	}
+
+	o.lock()
+	defer o.mu.Unlock()
+
+	added := 0
+	for _, e := range entries {
+		if _, loaded := o.nameMap.LoadOrStore(e.key, e.desc); !loaded {
+			added++
+		}
+	}
+	if added == 0 {
+		return 0, nil
+	}
+	return added, o.saveIndexLocked(true)
+}
+
 // UpdateAnnotations locates every descriptor for which match returns true,
 // replaces its annotations with a copy that has had apply run over it, and
 // persists the index, returning the number matched. The whole pass runs as

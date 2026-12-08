@@ -1342,6 +1342,52 @@ func TestRunChartJobs_SameSourceMultipleRewrites(t *testing.T) {
 	}
 }
 
+// TestRunChartJobs_UnrewrittenAlongsideRewrites is
+// TestSyncImages_UnrewrittenAlongsideRewrites for charts: the chart listed
+// as-is must survive the rewrites of the same chart, in any order, while a
+// rewrite-only run still leaves no source entry.
+func TestRunChartJobs_UnrewrittenAlongsideRewrites(t *testing.T) {
+	const source = "rancher-cluster-templates:0.5.2"
+	newJob := func(rewrite string) chartJob {
+		return chartJob{
+			cfg:     v1.Chart{Name: "rancher-cluster-templates-0.5.2.tgz", RepoURL: chartTestdataDir},
+			opts:    flags.AddChartOpts{ChartOpts: &action.ChartPathOptions{RepoURL: chartTestdataDir}},
+			rewrite: rewrite,
+		}
+	}
+	run := func(t *testing.T, jobs []chartJob, concurrency int) *store.Layout {
+		t.Helper()
+		s := newTestStore(t)
+		if err := runChartJobs(newTestContext(t), s, jobs, concurrency, defaultRootOpts(s.Root), defaultCliOpts(), nil); err != nil {
+			t.Fatalf("runChartJobs: %v", err)
+		}
+		return s
+	}
+
+	orders := map[string][]chartJob{
+		"plain first":  {newJob(""), newJob("myorg/chart-a:1.0.0"), newJob("myorg/chart-b:1.0.0")},
+		"plain middle": {newJob("myorg/chart-a:1.0.0"), newJob(""), newJob("myorg/chart-b:1.0.0")},
+		"plain last":   {newJob("myorg/chart-a:1.0.0"), newJob("myorg/chart-b:1.0.0"), newJob("")},
+	}
+	for name, jobs := range orders {
+		for _, concurrency := range []int{1, 3} {
+			t.Run(fmt.Sprintf("%s/concurrency=%d", name, concurrency), func(t *testing.T) {
+				s := run(t, jobs, concurrency)
+				for _, ref := range []string{source, "myorg/chart-a:1.0.0", "myorg/chart-b:1.0.0"} {
+					assertArtifactInStore(t, s, ref)
+				}
+			})
+		}
+	}
+
+	t.Run("rewrite only", func(t *testing.T) {
+		s := run(t, []chartJob{newJob("myorg/chart-a:1.0.0"), newJob("myorg/chart-b:1.0.0")}, 3)
+		assertArtifactInStore(t, s, "myorg/chart-a:1.0.0")
+		assertArtifactInStore(t, s, "myorg/chart-b:1.0.0")
+		assertArtifactNotInStore(t, s, source)
+	})
+}
+
 // TestTraverseChartLevels_SameChartRunsSerially asserts that jobs sharing a
 // chart name never overlap, while jobs for different charts still do.
 func TestTraverseChartLevels_SameChartRunsSerially(t *testing.T) {

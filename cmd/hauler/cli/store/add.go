@@ -612,6 +612,14 @@ func storeLocalImage(ctx context.Context, s *store.Layout, i v1.Image, rso *flag
 		return err
 	}
 
+	// Prevents rewrite from removing original source (not rewritten) if present in store
+	restoreSource := func() error { return nil }
+	if rewrite != "" {
+		if restoreSource, err = preserveSourceEntries(ctx, s, r.Name(), imageSourceMatcher(r)); err != nil {
+			return err
+		}
+	}
+
 	localDigest, err := s.AddLocalImage(ctx, r.Name())
 	if err != nil {
 		if ignoreErrors {
@@ -637,6 +645,9 @@ func storeLocalImage(ctx context.Context, s *store.Layout, i v1.Image, rso *flag
 			return fmt.Errorf("unable to parse rewrite name [%s]: %w", rewrite, err)
 		}
 		if err := rewriteReference(ctx, s, r, newRef, rawRewrite); err != nil {
+			return err
+		}
+		if err := restoreSource(); err != nil {
 			return err
 		}
 	}
@@ -770,6 +781,16 @@ func storeImage(ctx context.Context, s *store.Layout, i v1.Image, platform strin
 		}
 	}
 
+	// A rewrite renames every entry under the source name, so remember what
+	// was already stored there (an un-rewritten copy of this same image) and
+	// put it back afterwards
+	restoreSource := func() error { return nil }
+	if rewrite != "" {
+		if restoreSource, err = preserveSourceEntries(ctx, s, effectiveRef.Name(), imageSourceMatcher(effectiveRef)); err != nil {
+			return err
+		}
+	}
+
 	// fetch image along with any associated signatures and attestations.
 	// A fresh store.ImageStats is built inside the closure on every attempt,
 	// not once outside it, so a failed attempt's partial layer/byte counts
@@ -829,6 +850,9 @@ func storeImage(ctx context.Context, s *store.Layout, i v1.Image, platform strin
 			return fmt.Errorf("unable to parse rewrite name [%s]: %w", rewrite, err)
 		}
 		if err := rewriteReference(ctx, s, effectiveRef, newRef, rawRewrite); err != nil {
+			return err
+		}
+		if err := restoreSource(); err != nil {
 			return err
 		}
 	}
@@ -901,17 +925,9 @@ func rewriteReference(ctx context.Context, s *store.Layout, oldRef goname.Refere
 
 	log.BaseFromContext(ctx).Infof("rewriting [%s] to [%s]", oldTotalReg, newTotalReg)
 
-	// The write below still emits newTotalReg's un-normalized form (registry-preservation
-	// and library/-stripping above depend on go-containerregistry's literal "index.docker.io"
-	// default) -- only the match target is normalized, so lookup tolerates either vintage.
-	oldTotalRegNormalized := reference.NormalizeContainerd(oldTotalReg)
-
 	//find and update reference
 	matched, err := s.OCI.UpdateAnnotations(
-		func(d ocispec.Descriptor) bool {
-			return d.Annotations[ocispec.AnnotationRefName] == oldTotal &&
-				reference.NormalizeContainerd(d.Annotations[consts.ContainerdImageNameKey]) == oldTotalRegNormalized
-		},
+		imageSourceMatcher(oldRef),
 		func(a map[string]string) {
 			a[ocispec.AnnotationRefName] = newTotal
 			a[consts.ContainerdImageNameKey] = newTotalReg
@@ -926,6 +942,46 @@ func rewriteReference(ctx context.Context, s *store.Layout, oldRef goname.Refere
 	}
 
 	return nil
+}
+
+// imageSourceMatcher matches the index entries storeImage (and
+// storeLocalImage) add for oldRef before any rewrite: the image and every
+// signature, attestation, and SBOM stored alongside it under the same name.
+func imageSourceMatcher(oldRef goname.Reference) func(ocispec.Descriptor) bool {
+	oldRefContext := oldRef.Context()
+	oldTag := oldRef.Identifier()
+	if tag, ok := oldRef.(goname.Tag); ok {
+		oldTag = tag.TagStr()
+	}
+	oldTotal := oldRefContext.RepositoryStr() + ":" + oldTag
+	oldTotalRegNormalized := reference.NormalizeContainerd(oldRefContext.RegistryStr() + "/" + oldTotal)
+
+	return func(d ocispec.Descriptor) bool {
+		return d.Annotations[ocispec.AnnotationRefName] == oldTotal &&
+			reference.NormalizeContainerd(d.Annotations[consts.ContainerdImageNameKey]) == oldTotalRegNormalized
+	}
+}
+
+// preserveSourceEntries snapshots the index entries match selects and returns
+// a function that puts back any of them a rewrite has since renamed away.
+func preserveSourceEntries(ctx context.Context, s *store.Layout, name string, match func(ocispec.Descriptor) bool) (func() error, error) {
+	existing, err := s.OCI.Descriptors(match)
+	if err != nil {
+		return nil, fmt.Errorf("unable to read existing entries for [%s]: %w", name, err)
+	}
+	return func() error {
+		if len(existing) == 0 {
+			return nil
+		}
+		restored, err := s.OCI.AddIndexIfAbsent(existing...)
+		if err != nil {
+			return fmt.Errorf("unable to keep existing [%s] alongside its rewrite: %w", name, err)
+		}
+		if restored > 0 {
+			log.BaseFromContext(ctx).Debugf("kept existing [%s] in the store alongside its rewrite (%d entries)", name, restored)
+		}
+		return nil
+	}, nil
 }
 
 // imageregex parses image references starting with "image:" and with optional spaces or optional quotes
@@ -1447,6 +1503,13 @@ func fetchChart(ctx context.Context, s *store.Layout, j chartJob, tempRoot strin
 		return nil, nil, err
 	}
 
+	restoreSource := func() error { return nil }
+	if j.rewrite != "" {
+		if restoreSource, err = preserveSourceEntries(ctx, s, ref.Name(), chartSourceMatcher(ref)); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	// A fresh store.ImageStats is built inside the closure per attempt, same as storeImage.
 	var chartDesc ocispec.Descriptor
 	var stats *store.ImageStats
@@ -1486,6 +1549,9 @@ func fetchChart(ctx context.Context, s *store.Layout, j chartJob, tempRoot strin
 
 	if j.rewrite != "" {
 		if err := rewriteChartReference(ctx, s, ref, j.rewrite); err != nil {
+			return nil, nil, err
+		}
+		if err := restoreSource(); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -1753,10 +1819,7 @@ func rewriteChartReference(ctx context.Context, s *store.Layout, ref goname.Refe
 	}
 
 	// if rewrite omits a tag... keep the existing tag
-	oldTag := ref.Identifier()
-	if tag, ok := ref.(goname.Tag); ok {
-		oldTag = tag.TagStr()
-	}
+	oldTag := chartRefTag(ref)
 	if !strings.Contains(rewrite, ":") {
 		rewrite = strings.Join([]string{rewrite, oldTag}, ":")
 		newRef, err = reference.ParseReference(rewrite)
@@ -1786,9 +1849,7 @@ func rewriteChartReference(ctx context.Context, s *store.Layout, ref goname.Refe
 	log.BaseFromContext(ctx).Debugf("rewriting [%s] to [%s]", oldTotal, newTotal)
 
 	matched, err := s.OCI.UpdateAnnotations(
-		func(d ocispec.Descriptor) bool {
-			return d.Annotations[ocispec.AnnotationRefName] == oldTotal
-		},
+		chartSourceMatcher(ref),
 		func(a map[string]string) {
 			a[ocispec.AnnotationRefName] = newTotal
 		},
@@ -1802,6 +1863,23 @@ func rewriteChartReference(ctx context.Context, s *store.Layout, ref goname.Refe
 	}
 
 	return nil
+}
+
+// chartRefTag is ref's tag, or its identifier when ref isn't a tag.
+func chartRefTag(ref goname.Reference) string {
+	if tag, ok := ref.(goname.Tag); ok {
+		return tag.TagStr()
+	}
+	return ref.Identifier()
+}
+
+// chartSourceMatcher matches the index entry fetchChart adds for ref before
+// any rewrite.
+func chartSourceMatcher(ref goname.Reference) func(ocispec.Descriptor) bool {
+	oldTotal := ref.Context().RepositoryStr() + ":" + chartRefTag(ref)
+	return func(d ocispec.Descriptor) bool {
+		return d.Annotations[ocispec.AnnotationRefName] == oldTotal
+	}
 }
 
 // encodeOriginalChartRef combines a chart's source repoURL with its pre-rewrite

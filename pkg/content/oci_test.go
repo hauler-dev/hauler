@@ -1588,6 +1588,60 @@ func TestOCI_UpdateAnnotationsRekeysRenamedEntry(t *testing.T) {
 	}
 }
 
+// TestOCI_DescriptorsAndAddIndexIfAbsent covers the snapshot/restore pair a
+// rewrite uses to keep an un-rewritten copy: a snapshot taken before a rename
+// restores the renamed-away entry, and never replaces one still present.
+func TestOCI_DescriptorsAndAddIndexIfAbsent(t *testing.T) {
+	dir := t.TempDir()
+	o := newTestOCI(t, dir)
+
+	src := refDescriptor(1) // example.com/repo1:tag1
+	srcRef := src.Annotations[ocispec.AnnotationRefName]
+	other := refDescriptor(2)
+	for _, d := range []ocispec.Descriptor{src, other} {
+		if err := o.AddIndex(d); err != nil {
+			t.Fatalf("seed AddIndex: %v", err)
+		}
+	}
+	match := func(d ocispec.Descriptor) bool { return d.Annotations[ocispec.AnnotationRefName] == srcRef }
+
+	snap, err := o.Descriptors(match)
+	if err != nil {
+		t.Fatalf("Descriptors: %v", err)
+	}
+	if len(snap) != 1 || snap[0].Digest != src.Digest {
+		t.Fatalf("Descriptors = %v, want just %s", snap, srcRef)
+	}
+
+	// Still present: restoring must leave it (and its annotations) alone.
+	if n, err := o.AddIndexIfAbsent(snap...); err != nil || n != 0 {
+		t.Fatalf("AddIndexIfAbsent with entry present = (%d, %v), want (0, nil)", n, err)
+	}
+
+	if _, err := o.UpdateAnnotations(match, func(a map[string]string) {
+		a[ocispec.AnnotationRefName] = "example.com/repo1:renamed"
+	}); err != nil {
+		t.Fatalf("UpdateAnnotations: %v", err)
+	}
+	if n, err := o.AddIndexIfAbsent(snap...); err != nil || n != 1 {
+		t.Fatalf("AddIndexIfAbsent after rename = (%d, %v), want (1, nil)", n, err)
+	}
+
+	// The restore must be durable, not just in memory: reopen from disk.
+	reopened := newTestOCI(t, dir)
+	refs := map[string]int{}
+	if err := reopened.Walk(func(_ string, d ocispec.Descriptor) error {
+		refs[d.Annotations[ocispec.AnnotationRefName]]++
+		return nil
+	}); err != nil {
+		t.Fatalf("Walk: %v", err)
+	}
+	otherRef := other.Annotations[ocispec.AnnotationRefName]
+	if refs[srcRef] != 1 || refs["example.com/repo1:renamed"] != 1 || refs[otherRef] != 1 || len(refs) != 3 {
+		t.Errorf("refs after rename + restore = %v, want one each of %q, %q, %q", refs, srcRef, "example.com/repo1:renamed", otherRef)
+	}
+}
+
 // TestOCI_UpdateAnnotationsNoMatchDoesNotWrite verifies that when no
 // descriptor matches, UpdateAnnotations returns (0, nil) and does not touch
 // index.json on disk at all -- not even a no-op rewrite.

@@ -2218,6 +2218,63 @@ func TestSyncImages_SameSourceMultipleRewrites(t *testing.T) {
 	}
 }
 
+// TestSyncImages_UnrewrittenAlongsideRewrites lists one image both as-is and
+// with rewrites. A rewrite renames every entry under the source name, so it
+// must not take the un-rewritten copy with it, whichever order the jobs run
+// in; a rewrite-only sync must still leave no source entry behind.
+func TestSyncImages_UnrewrittenAlongsideRewrites(t *testing.T) {
+	host, remoteOpts := newTestRegistry(t)
+	seedImage(t, host, "src/nginx", "latest", remoteOpts...)
+	src := host + "/src/nginx:latest"
+	plain := imageJob{img: v1.Image{Name: src}}
+	tag1 := imageJob{img: v1.Image{Name: src}, rewrite: "dst/nginx:tag1"}
+	tag2 := imageJob{img: v1.Image{Name: src}, rewrite: "dst/nginx:tag2"}
+
+	orders := map[string][]imageJob{
+		"plain first":  {plain, tag1, tag2},
+		"plain middle": {tag1, plain, tag2},
+		"plain last":   {tag1, tag2, plain},
+	}
+	for name, jobs := range orders {
+		for _, concurrency := range []int{1, 4} {
+			t.Run(fmt.Sprintf("%s/concurrency=%d", name, concurrency), func(t *testing.T) {
+				s := newTestStore(t)
+				if err := runImageJobs(newTestContext(t), s, jobs, concurrency, defaultRootOpts(s.Root), defaultCliOpts(), nil); err != nil {
+					t.Fatalf("runImageJobs: %v", err)
+				}
+				for _, ref := range []string{"src/nginx:latest", "dst/nginx:tag1", "dst/nginx:tag2"} {
+					assertArtifactInStore(t, s, ref)
+				}
+			})
+		}
+	}
+
+	t.Run("rewrite only", func(t *testing.T) {
+		s := newTestStore(t)
+		if err := runImageJobs(newTestContext(t), s, []imageJob{tag1, tag2}, 4, defaultRootOpts(s.Root), defaultCliOpts(), nil); err != nil {
+			t.Fatalf("runImageJobs: %v", err)
+		}
+		assertArtifactInStore(t, s, "dst/nginx:tag1")
+		assertArtifactInStore(t, s, "dst/nginx:tag2")
+		assertArtifactNotInStore(t, s, "src/nginx:latest")
+	})
+
+	// The un-rewritten copy may come from an earlier document in the same
+	// sync (or an earlier sync), not just the same job list.
+	t.Run("plain in an earlier pass", func(t *testing.T) {
+		s := newTestStore(t)
+		ctx := newTestContext(t)
+		if err := runImageJobs(ctx, s, []imageJob{plain}, 4, defaultRootOpts(s.Root), defaultCliOpts(), nil); err != nil {
+			t.Fatalf("runImageJobs (plain): %v", err)
+		}
+		if err := runImageJobs(ctx, s, []imageJob{tag1}, 4, defaultRootOpts(s.Root), defaultCliOpts(), nil); err != nil {
+			t.Fatalf("runImageJobs (rewrite): %v", err)
+		}
+		assertArtifactInStore(t, s, "src/nginx:latest")
+		assertArtifactInStore(t, s, "dst/nginx:tag1")
+	})
+}
+
 func TestGroupImageJobsBySource(t *testing.T) {
 	jobs := []imageJob{
 		{img: v1.Image{Name: "nginx"}, rewrite: "a"},
