@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -1226,17 +1227,19 @@ func traverseChartLevels(ctx context.Context, jobs []chartJob, concurrency int, 
 
 		g, gctx := errgroup.WithContext(ctx)
 		g.SetLimit(concurrency)
-		for _, j := range level {
+		for _, group := range groupChartJobs(level) {
 			g.Go(func() error {
-				gotImages, gotDeps, err := fetch(gctx, j)
-				if err != nil {
-					return err
+				for _, j := range group {
+					gotImages, gotDeps, err := fetch(gctx, j)
+					if err != nil {
+						return err
+					}
+					mu.Lock()
+					images = append(images, gotImages...)
+					deps = append(deps, gotDeps...)
+					fetched++
+					mu.Unlock()
 				}
-				mu.Lock()
-				images = append(images, gotImages...)
-				deps = append(deps, gotDeps...)
-				fetched++
-				mu.Unlock()
 				return nil
 			})
 		}
@@ -1270,6 +1273,28 @@ func traverseChartLevels(ctx context.Context, jobs []chartJob, concurrency int, 
 // is two genuinely different pulls.
 func chartJobKey(j chartJob) string {
 	return j.cfg.Name + "|" + j.cfg.RepoURL + "|" + j.cfg.Version
+}
+
+// groupChartJobs partitions jobs by chartJobGroupKey, keeping groups in the
+// order of their first job and jobs in their original order within a group.
+func groupChartJobs(jobs []chartJob) [][]chartJob {
+	var groups [][]chartJob
+	index := make(map[string]int, len(jobs))
+	for _, j := range jobs {
+		key := chartJobGroupKey(j)
+		i, ok := index[key]
+		if !ok {
+			i = len(groups)
+			index[key] = i
+			groups = append(groups, nil)
+		}
+		groups[i] = append(groups[i], j)
+	}
+	return groups
+}
+
+func chartJobGroupKey(j chartJob) string {
+	return path.Base(j.cfg.Name)
 }
 
 // runChartJobs stores every chart in jobs and everything the tree below them

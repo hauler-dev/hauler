@@ -1307,6 +1307,105 @@ func TestStoreChart_Rewrite(t *testing.T) {
 	}
 }
 
+// TestRunChartJobs_SameSourceMultipleRewrites lists one chart many times,
+// each with a different rewrite. Each job adds the chart under its source
+// name and then renames that entry, so run concurrently the jobs share one
+// entry and a rename can find nothing left to rename
+func TestRunChartJobs_SameSourceMultipleRewrites(t *testing.T) {
+	const copies = 12
+	rewrites := make([]string, 0, copies)
+	for i := 0; i < copies; i++ {
+		rewrites = append(rewrites, fmt.Sprintf("myorg/chart-%d:1.0.%d", i, i))
+	}
+
+	for _, concurrency := range []int{1, copies} {
+		t.Run(fmt.Sprintf("concurrency=%d", concurrency), func(t *testing.T) {
+			for iter := 0; iter < 5; iter++ {
+				jobs := make([]chartJob, 0, len(rewrites))
+				for _, rw := range rewrites {
+					jobs = append(jobs, chartJob{
+						cfg:     v1.Chart{Name: "rancher-cluster-templates-0.5.2.tgz", RepoURL: chartTestdataDir},
+						opts:    flags.AddChartOpts{ChartOpts: &action.ChartPathOptions{RepoURL: chartTestdataDir}},
+						rewrite: rw,
+					})
+				}
+				s := newTestStore(t)
+				ctx := newTestContext(t)
+				if err := runChartJobs(ctx, s, jobs, concurrency, defaultRootOpts(s.Root), defaultCliOpts(), nil); err != nil {
+					t.Fatalf("iter %d: runChartJobs: %v", iter, err)
+				}
+				for _, rw := range rewrites {
+					assertArtifactInStore(t, s, rw)
+				}
+			}
+		})
+	}
+}
+
+// TestTraverseChartLevels_SameChartRunsSerially asserts that jobs sharing a
+// chart name never overlap, while jobs for different charts still do.
+func TestTraverseChartLevels_SameChartRunsSerially(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		inFlight = map[string]int{}
+		peakSame int
+		peakAll  int
+		total    int
+	)
+	fetch := func(_ context.Context, j chartJob) ([]imageJob, []chartJob, error) {
+		mu.Lock()
+		inFlight[j.cfg.Name]++
+		total++
+		peakSame = max(peakSame, inFlight[j.cfg.Name])
+		peakAll = max(peakAll, total)
+		mu.Unlock()
+
+		time.Sleep(5 * time.Millisecond)
+
+		mu.Lock()
+		inFlight[j.cfg.Name]--
+		total--
+		mu.Unlock()
+		return nil, nil, nil
+	}
+
+	var jobs []chartJob
+	for _, name := range []string{"a", "b", "c", "d"} {
+		for i := 0; i < 3; i++ {
+			j := newChartJob(name)
+			j.rewrite = fmt.Sprintf("org/%s-%d", name, i)
+			jobs = append(jobs, j)
+		}
+	}
+
+	_, charts, err := traverseChartLevels(context.Background(), jobs, 4, fetch)
+	if err != nil {
+		t.Fatalf("traverseChartLevels: %v", err)
+	}
+	if charts != len(jobs) {
+		t.Errorf("charts fetched = %d, want %d", charts, len(jobs))
+	}
+	if peakSame != 1 {
+		t.Errorf("peak in-flight fetches for one chart = %d, want 1", peakSame)
+	}
+	if peakAll < 2 {
+		t.Errorf("peak in-flight fetches overall = %d, want different charts to run in parallel", peakAll)
+	}
+}
+
+func TestChartJobGroupKey(t *testing.T) {
+	cases := map[string]string{
+		"rancher":                                    "rancher",
+		"oci://ghcr.io/hauler-dev/hauler-helm":       "hauler-helm",
+		"charts/rancher-cluster-templates-0.5.2.tgz": "rancher-cluster-templates-0.5.2.tgz",
+	}
+	for in, want := range cases {
+		if got := chartJobGroupKey(chartJob{cfg: v1.Chart{Name: in}}); got != want {
+			t.Errorf("chartJobGroupKey(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 // seedChartWithImages builds a minimal Helm chart whose helm.sh/images
 // annotation lists the given image refs and saves it as a .tgz into dir.
 // Returns the path to the saved .tgz file.
