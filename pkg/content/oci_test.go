@@ -1551,6 +1551,43 @@ func TestOCI_UpdateAnnotations(t *testing.T) {
 	}
 }
 
+// TestOCI_UpdateAnnotationsRekeysRenamedEntry verifies a rename moves the
+// entry to the nameMap key of its new ref name.
+func TestOCI_UpdateAnnotationsRekeysRenamedEntry(t *testing.T) {
+	dir := t.TempDir()
+	o := newTestOCI(t, dir)
+
+	src := refDescriptor(1) // example.com/repo1:tag1
+	srcRef := src.Annotations[ocispec.AnnotationRefName]
+	if err := o.AddIndex(src); err != nil {
+		t.Fatalf("seed AddIndex: %v", err)
+	}
+
+	if _, err := o.UpdateAnnotations(
+		func(d ocispec.Descriptor) bool { return d.Annotations[ocispec.AnnotationRefName] == srcRef },
+		func(a map[string]string) { a[ocispec.AnnotationRefName] = "example.com/repo1:renamed" },
+	); err != nil {
+		t.Fatalf("UpdateAnnotations: %v", err)
+	}
+
+	// Re-add the source name: it must land as a new entry, not overwrite the
+	// renamed one.
+	if err := o.AddIndex(refDescriptor(1)); err != nil {
+		t.Fatalf("re-add AddIndex: %v", err)
+	}
+
+	refs := map[string]int{}
+	if err := o.Walk(func(_ string, d ocispec.Descriptor) error {
+		refs[d.Annotations[ocispec.AnnotationRefName]]++
+		return nil
+	}); err != nil {
+		t.Fatalf("Walk: %v", err)
+	}
+	if refs["example.com/repo1:renamed"] != 1 || refs[srcRef] != 1 || len(refs) != 2 {
+		t.Errorf("refs after rename + re-add = %v, want exactly one each of %q and %q", refs, "example.com/repo1:renamed", srcRef)
+	}
+}
+
 // TestOCI_UpdateAnnotationsNoMatchDoesNotWrite verifies that when no
 // descriptor matches, UpdateAnnotations returns (0, nil) and does not touch
 // index.json on disk at all -- not even a no-op rewrite.
