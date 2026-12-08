@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/rs/zerolog"
@@ -49,21 +50,68 @@ func CAPool(caFile string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
+// http2HealthCheck pings an idle HTTP/2 connection and closes it when the ping goes unanswered, so a stalled download fails into --retries instead of waiting on the kernel.
+var http2HealthCheck = http.HTTP2Config{
+	SendPingTimeout:  30 * time.Second,
+	PingTimeout:      15 * time.Second,
+	WriteByteTimeout: 30 * time.Second,
+}
+
+// withHealthChecks turns on the HTTP/2 health checks for tr.
+func withHealthChecks(tr *http.Transport) {
+	if tr.HTTP2 == nil {
+		tr.HTTP2 = &http.HTTP2Config{}
+	}
+	tr.HTTP2.SendPingTimeout = http2HealthCheck.SendPingTimeout
+	tr.HTTP2.PingTimeout = http2HealthCheck.PingTimeout
+	tr.HTTP2.WriteByteTimeout = http2HealthCheck.WriteByteTimeout
+}
+
+// NewTransport returns a clone of the default registry transport with the HTTP/2 health checks turned on.
+func NewTransport() (*http.Transport, error) {
+	defaultTransport, ok := remote.DefaultTransport.(*http.Transport)
+	if !ok {
+		return nil, fmt.Errorf("unexpected default transport type %T", remote.DefaultTransport)
+	}
+	tr := defaultTransport.Clone()
+	withHealthChecks(tr)
+	return tr, nil
+}
+
+// sharedTransport is built once so every caller without TLS options shares one connection pool.
+var sharedTransport = sync.OnceValues(NewTransport)
+
+// tlsTransportKey is the TLS setting a cached transport was built for, with caFile left empty when insecure wins.
+type tlsTransportKey struct {
+	insecure bool
+	caFile   string
+}
+
+// tlsTransports caches one transport per TLS setting, so every caller with the same --ca-file or insecure setting shares one connection pool.
+var tlsTransports sync.Map
+
 // BuildTransport returns a RoundTripper configured with the requested TLS
 // settings. It also warns if the image pull makes a request over plain HTTP.
 //
 // insecureSkipTLSVerify takes precedence over caFile. When enabled, caFile is
 // ignored.
 func BuildTransport(insecureSkipTLSVerify bool, caFile string) (http.RoundTripper, error) {
-	base := remote.DefaultTransport
+	shared, err := sharedTransport()
+	if err != nil {
+		return nil, err
+	}
+	var base http.RoundTripper = shared
 
 	if insecureSkipTLSVerify || caFile != "" {
-		defaultTransport, ok := remote.DefaultTransport.(*http.Transport)
-		if !ok {
-			return nil, fmt.Errorf("unexpected default transport type %T", remote.DefaultTransport)
+		key := tlsTransportKey{insecure: insecureSkipTLSVerify}
+		if !insecureSkipTLSVerify {
+			key.caFile = caFile
+		}
+		if cached, ok := tlsTransports.Load(key); ok {
+			return &transport{base: cached.(*http.Transport)}, nil
 		}
 
-		tr := defaultTransport.Clone()
+		tr := shared.Clone()
 
 		if tr.TLSClientConfig == nil {
 			tr.TLSClientConfig = &tls.Config{}
@@ -82,7 +130,8 @@ func BuildTransport(insecureSkipTLSVerify bool, caFile string) (http.RoundTrippe
 			tr.TLSClientConfig.RootCAs = pool
 		}
 
-		base = tr
+		cached, _ := tlsTransports.LoadOrStore(key, tr)
+		base = cached.(*http.Transport)
 	}
 
 	return &transport{

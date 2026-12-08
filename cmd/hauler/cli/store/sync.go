@@ -59,9 +59,14 @@ func SyncCmd(ctx context.Context, o *flags.SyncOpts, s *store.Layout, rso *flags
 			if err != nil {
 				return fmt.Errorf("failed to fetch product manifest for [%s]: %w", productName, err)
 			}
+			tr, err := content.BuildTransport(o.InsecureSkipTLSVerify, o.CaFile)
+			if err != nil {
+				return err
+			}
 			remoteImg, err := remote.Image(parsedRef,
 				remote.WithAuthFromKeychain(authn.DefaultKeychain),
 				remote.WithContext(ctx),
+				remote.WithTransport(tr),
 			)
 			if err != nil {
 				return fmt.Errorf("failed to fetch product manifest for [%s]: %w", productName, err)
@@ -202,32 +207,11 @@ func SyncCmd(ctx context.Context, o *flags.SyncOpts, s *store.Layout, rso *flags
 			if remote {
 				l.Debugf("detected remote manifest... starting download... [%s]", audit.SanitizeURL(haulPath))
 
-				h := getter.NewHttp(o.InsecureSkipTLSVerify, o.CaFile)
-				parsedURL, err := url.Parse(haulPath)
+				local, err := downloadToDir(ctx, haulPath, tempDir, rso, ro, o.InsecureSkipTLSVerify, o.CaFile)
 				if err != nil {
 					return err
 				}
-				rc, err := h.Open(ctx, parsedURL)
-				if err != nil {
-					return err
-				}
-				defer rc.Close()
-
-				fileName := h.Name(parsedURL)
-				if fileName == "" {
-					fileName = filepath.Base(parsedURL.Path)
-				}
-				haulPath = filepath.Join(tempDir, fileName)
-
-				out, err := os.Create(haulPath)
-				if err != nil {
-					return err
-				}
-				defer out.Close()
-
-				if _, err = io.Copy(out, rc); err != nil {
-					return err
-				}
+				haulPath = local
 			}
 
 			fi, err := os.Open(haulPath)
@@ -264,32 +248,11 @@ func SyncCmd(ctx context.Context, o *flags.SyncOpts, s *store.Layout, rso *flags
 			if strings.HasPrefix(haulPath, "http://") || strings.HasPrefix(haulPath, "https://") {
 				l.Debugf("detected remote image.txt... starting download... [%s]", audit.SanitizeURL(haulPath))
 
-				h := getter.NewHttp(o.InsecureSkipTLSVerify, o.CaFile)
-				parsedURL, err := url.Parse(haulPath)
+				local, err := downloadToDir(ctx, haulPath, tempDir, rso, ro, o.InsecureSkipTLSVerify, o.CaFile)
 				if err != nil {
 					return err
 				}
-				rc, err := h.Open(ctx, parsedURL)
-				if err != nil {
-					return err
-				}
-				defer rc.Close()
-
-				fileName := h.Name(parsedURL)
-				if fileName == "" {
-					fileName = filepath.Base(parsedURL.Path)
-				}
-				haulPath = filepath.Join(tempDir, fileName)
-
-				out, err := os.Create(haulPath)
-				if err != nil {
-					return err
-				}
-				defer out.Close()
-
-				if _, err = io.Copy(out, rc); err != nil {
-					return err
-				}
+				haulPath = local
 			}
 
 			fi, err := os.Open(haulPath)
@@ -970,24 +933,54 @@ func resolveAndVerify(ctx context.Context, cache *cosign.Cache, j imageJob, rso 
 	return pinned, nil
 }
 
-// headDescriptor resolves ref with one HEAD under the --retries budget and
-// returns its descriptor. The TLS knobs only replace the transport when set,
-// so a caller passing neither keeps the default transport unchanged.
+// downloadToDir fetches urlStr into destDir under the --retries budget and returns the local path.
+func downloadToDir(ctx context.Context, urlStr, destDir string, rso *flags.StoreRootOpts, ro *flags.CliRootOpts, insecureSkipTLSVerify bool, caFile string) (string, error) {
+	h := getter.NewHttp(insecureSkipTLSVerify, caFile)
+	parsedURL, err := url.Parse(urlStr)
+	if err != nil {
+		return "", err
+	}
+
+	var localPath string
+	err = retry.Operation(ctx, rso, ro, func() error {
+		rc, err := h.Open(ctx, parsedURL)
+		if err != nil {
+			return err
+		}
+		defer rc.Close()
+
+		fileName := h.Name(parsedURL)
+		if fileName == "" {
+			fileName = filepath.Base(parsedURL.Path)
+		}
+		localPath = filepath.Join(destDir, fileName)
+
+		out, err := os.Create(localPath)
+		if err != nil {
+			return err
+		}
+		defer out.Close()
+
+		_, err = io.Copy(out, rc)
+		return err
+	})
+	return localPath, err
+}
+
+// headDescriptor resolves ref with one HEAD under the --retries budget and returns its descriptor.
 func headDescriptor(ctx context.Context, ref goname.Reference, rso *flags.StoreRootOpts, ro *flags.CliRootOpts, insecureSkipTLSVerify bool, caFile string) (*gv1.Descriptor, error) {
+	tr, err := content.BuildTransport(insecureSkipTLSVerify, caFile)
+	if err != nil {
+		return nil, err
+	}
 	opts := []remote.Option{
 		remote.WithAuthFromKeychain(authn.DefaultKeychain),
 		remote.WithContext(ctx),
-	}
-	if insecureSkipTLSVerify || caFile != "" {
-		tr, err := content.BuildTransport(insecureSkipTLSVerify, caFile)
-		if err != nil {
-			return nil, err
-		}
-		opts = append(opts, remote.WithTransport(tr))
+		remote.WithTransport(tr),
 	}
 
 	var desc *gv1.Descriptor
-	err := retry.Operation(ctx, rso, ro, func() error {
+	err = retry.Operation(ctx, rso, ro, func() error {
 		d, headErr := remote.Head(ref, opts...)
 		if headErr != nil {
 			return headErr
