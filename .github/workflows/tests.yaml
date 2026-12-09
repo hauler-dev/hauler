@@ -279,6 +279,22 @@ jobs:
           hauler store extract hauler/hauler-manifest-local.yaml:latest
           # view extracted content from store
           cat hauler-manifest-local.yaml
+          # verify via extracting a container image as a tar and loading it with docker
+          hauler store extract ghcr.io/hauler-dev/kubewarden/audit-scanner:v1.35.0
+          docker load --input ghcr_io_hauler_dev_kubewarden_audit_scanner_v1_35_0.tar
+          docker image inspect ghcr.io/hauler-dev/kubewarden/audit-scanner:v1.35.0 > /dev/null
+          # verify via extracting one platform of a multi-platform image
+          hauler store extract custom-path/busybox:latest --platform linux/arm64 --output busybox-arm64
+          BUSYBOX_TAR=$(ls busybox-arm64/*.tar)
+          tar -xOf "$BUSYBOX_TAR" "$(tar -xOf "$BUSYBOX_TAR" manifest.json | jq -r '.[0].Config')" | jq -e '.architecture == "arm64"'
+          # verify via extracting an image by digest
+          hauler store extract ghcr.io/hauler-dev/distroless/base@sha256:7fa7445dfbebae4f4b7ab0e6ef99276e96075ae42584af6286ba080750d6dfe5
+          test -f ghcr_io_hauler_dev_distroless_base_sha256_7fa7445dfbebae4f4b7ab0e6ef99276e96075ae42584af6286ba080750d6dfe5.tar
+          # verify invalid platforms fail
+          ! hauler store extract custom-path/busybox:latest --platform linux || exit 1
+          ! hauler store extract custom-path/busybox:latest --platform linux/amd64,linux/arm64 || exit 1
+          ! hauler store extract hauler/hauler-manifest-local.yaml:latest --platform garbage || exit 1
+          rm -rf busybox-arm64 ghcr_io_hauler_dev_*.tar
 
       - name: Verify - hauler store info
         run: |

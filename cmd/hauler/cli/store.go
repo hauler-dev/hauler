@@ -49,7 +49,15 @@ func addStoreExtract(rso *flags.StoreRootOpts, ro *flags.CliRootOpts) *cobra.Com
 		Use:     "extract",
 		Short:   "Extract artifacts from the content store to disk",
 		Aliases: []string{"x"},
-		Args:    cobra.ExactArgs(1),
+		Example: `  # extract a file
+  hauler store extract hauler/install.sh:latest
+
+  # extract an image as a docker load compatible tar
+  hauler store extract ghcr.io/hauler-dev/library/busybox:stable
+
+  # extract an image for a specific platform to a directory
+  hauler store extract ghcr.io/hauler-dev/library/busybox:stable --platform linux/arm64 --output images`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 
