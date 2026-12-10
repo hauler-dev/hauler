@@ -25,6 +25,7 @@ import (
 	"hauler.dev/go/hauler/v2/pkg/consts"
 	"hauler.dev/go/hauler/v2/pkg/content"
 	"hauler.dev/go/hauler/v2/pkg/log"
+	"hauler.dev/go/hauler/v2/pkg/reference"
 	"hauler.dev/go/hauler/v2/pkg/retry"
 	"hauler.dev/go/hauler/v2/pkg/store"
 )
@@ -290,7 +291,7 @@ func CopyCmd(ctx context.Context, o *flags.CopyOpts, s *store.Layout, targetRef 
 				destRef = repo + "@" + desc.Digest.String()
 			}
 
-			toRef, err := content.RewriteRefToRegistry(destRef, components[1])
+			toRef, err := rewriteCopyReference(destRef, baseRef, desc.Annotations[consts.ContainerdImageNameKey], components[1])
 			if err != nil {
 				if !ignoreErrors {
 					fatalErr = fmt.Errorf("rewriting ref [%s]: %w", baseRef, err)
@@ -411,6 +412,20 @@ func resolveCopyCtype(ctx context.Context, s *store.Layout, desc ocispec.Descrip
 	}
 
 	return resolveCtype(desc, m.Config.MediaType), nil
+}
+
+// A dotted first segment is ambiguous after the store strips the source host.
+// Preserve it only when the qualified image name confirms the full stored path.
+func rewriteCopyReference(destRef, baseRef, qualifiedRef, targetRegistry string) (string, error) {
+	first, _, hasPath := strings.Cut(baseRef, "/")
+	if hasPath && (first == "localhost" || strings.Contains(first, ".")) && !strings.Contains(first, ":") {
+		if ref, err := reference.ParseReference(qualifiedRef); err == nil &&
+			ref.Context().RegistryStr() != "" && ref.Context().RepositoryStr() == repoFromBaseRef(baseRef) {
+			// Give the parser an unambiguous host slot; it is replaced, not contacted.
+			destRef = "store.invalid/" + destRef
+		}
+	}
+	return content.RewriteRefToRegistry(destRef, targetRegistry)
 }
 
 // repoFromBaseRef strips any digest and/or tag from a stored ref name, yielding
