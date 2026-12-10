@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -1172,18 +1173,19 @@ func runImageJobs(ctx context.Context, s *store.Layout, jobs []imageJob, concurr
 }
 
 // runRemoteImageJobsWith stores remote image jobs concurrently, bounded by
-// concurrency, inside a progress session the caller already started (or nil)
+// concurrency workers, with jobs that share a source ref run one at a time
+// (see groupImageJobsBySource), inside a progress session the caller already started (or nil)
 // and against a baseLogger the caller already derived. It never calls
 // Start/Stop, so one caller can span a single session across several phases.
 // jobs must be remote-only -- runImageJobs runs the local Docker pass itself,
 // before the session opens.
 //
-// errgroup.WithContext + SetLimit(concurrency) gives both fail-fast and
-// --ignore-errors semantics: with --ignore-errors storeImage warns and
-// returns nil, so g.Wait() never observes an error; otherwise a failing job
-// cancels the group's derived context, which every other in-flight storeImage
-// call observes via content.OCI.WriteBlob's context-aware writes, and g.Wait()
-// returns that one real error, not an aggregate.
+// Fail-fast and --ignore-errors semantics: with --ignore-errors storeImage
+// warns and returns nil, so no job ever fails the run; otherwise the first
+// failing job cancels the shared derived context, which every other in-flight
+// storeImage call observes via content.OCI.WriteBlob's context-aware writes,
+// and the run returns that one real error, not an aggregate. Jobs still
+// queued after that are picked up and abort on the cancelled context.
 //
 // Each job resolves, verifies, and stores in one goroutine rather than across
 // separate passes, so verification runs at the same concurrency as the pulls
@@ -1194,7 +1196,7 @@ func runRemoteImageJobsWith(ctx context.Context, s *store.Layout, jobs []imageJo
 	}
 
 	// The cache is per-call rather than per-run so its lifetime is bracketed by
-	// the g.Wait() below: Verifier.Close must not run while a Verify is still
+	// the wg.Wait() below: Verifier.Close must not run while a Verify is still
 	// in flight. One call covers one document's images, which is where the
 	// sharing matters -- a Rancher manifest's 880 images build trust material
 	// once between them, not 880 times. A manifest file holding several Images
@@ -1204,56 +1206,119 @@ func runRemoteImageJobsWith(ctx context.Context, s *store.Layout, jobs []imageJo
 
 	ignoreErrors := flags.ShouldIgnoreErrors(ro)
 
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(concurrency)
-	for _, j := range jobs {
-		g.Go(func() error {
-			// Began must be called from inside the goroutine, after
-			// g.Go's semaphore acquisition, not from the outer loop:
-			// g.Go blocks the outer loop until a concurrency slot is
-			// free, so this is the earliest point the job has actually
-			// started. Calling Began any earlier would mark a queued
-			// job "in flight" while it's still waiting for a slot.
-			//
-			// Finished is deferred so the verify-failure return below
-			// clears the row too; a live region that keeps drawing a
-			// dropped image never stops.
-			if progress != nil {
-				progress.Began(j.img.Name)
-				defer progress.Finished(j.img.Name)
-			}
-			jl := baseLogger.With(log.Fields{"image": j.img.Name})
-			jctx := jl.WithContext(gctx)
-			// storeImage lines that already name their ref inline (e.g.
-			// its "✓ added <ref> ..." line) fetch this unadorned base
-			// logger via log.BaseFromContext instead of log.FromContext,
-			// so they don't duplicate the ref with the "image=..." field
-			// below. Lines that don't name the ref (retry.Operation's
-			// warnings, store-layer debug output) keep calling
-			// log.FromContext(ctx) and keep the field for attribution.
-			jctx = log.WithBaseLogger(jctx, baseLogger)
-
-			pinned, err := resolveAndVerify(jctx, cache, j, rso, ro)
-			if err != nil {
-				// A verification failure either fails the run or is stored
-				// unverified, depending on --ignore-errors -- see
-				// logVerifyFailure's doc for the exact rule, including the
-				// context.Canceled case that overrides both. propagate=false
-				// falls through to the same storeImage call the success path
-				// uses, with whatever digest resolveAndVerify already pinned
-				// (or "" if the failure happened before the pin).
-				if propagate := logVerifyFailure(baseLogger, j.img.Name, err, ignoreErrors); propagate {
-					return err
-				}
-			}
-			// verified is true only when verification was both requested
-			// and succeeded: err is nil on success and stays non-nil on a
-			// failure that fell through to here under --ignore-errors.
-			verified := err == nil && !j.verifyConfig().Empty()
-			return storeImage(jctx, s, j.img, j.platform, j.excludeExtras, rso, ro, j.rewrite, pinned, verified)
+	gctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var (
+		firstErr error
+		errOnce  sync.Once
+	)
+	fail := func(err error) {
+		errOnce.Do(func() {
+			firstErr = err
+			cancel(err)
 		})
 	}
-	return g.Wait()
+
+	runJob := func(j imageJob) error {
+		// Began is called here, when a worker actually picks the job
+		// up, not when it's queued, so a job waiting behind another
+		// in its group (or for a free worker) isn't drawn as in
+		// flight.
+		//
+		// Finished is deferred so the verify-failure return below
+		// clears the row too; a live region that keeps drawing a
+		// dropped image never stops.
+		if progress != nil {
+			progress.Began(j.img.Name)
+			defer progress.Finished(j.img.Name)
+		}
+		jl := baseLogger.With(log.Fields{"image": j.img.Name})
+		jctx := jl.WithContext(gctx)
+		// storeImage lines that already name their ref inline (e.g.
+		// its "✓ added <ref> ..." line) fetch this unadorned base
+		// logger via log.BaseFromContext instead of log.FromContext,
+		// so they don't duplicate the ref with the "image=..." field
+		// below. Lines that don't name the ref (retry.Operation's
+		// warnings, store-layer debug output) keep calling
+		// log.FromContext(ctx) and keep the field for attribution.
+		jctx = log.WithBaseLogger(jctx, baseLogger)
+
+		pinned, err := resolveAndVerify(jctx, cache, j, rso, ro)
+		if err != nil {
+			// A verification failure either fails the run or is stored
+			// unverified, depending on --ignore-errors -- see
+			// logVerifyFailure's doc for the exact rule, including the
+			// context.Canceled case that overrides both. propagate=false
+			// falls through to the same storeImage call the success path
+			// uses, with whatever digest resolveAndVerify already pinned
+			// (or "" if the failure happened before the pin).
+			if propagate := logVerifyFailure(baseLogger, j.img.Name, err, ignoreErrors); propagate {
+				return err
+			}
+		}
+		// verified is true only when verification was both requested
+		// and succeeded: err is nil on success and stays non-nil on a
+		// failure that fell through to here under --ignore-errors.
+		verified := err == nil && !j.verifyConfig().Empty()
+		return storeImage(jctx, s, j.img, j.platform, j.excludeExtras, rso, ro, j.rewrite, pinned, verified)
+	}
+
+	// Jobs for the same source ref run one at a time and different sources run
+	// in parallel. storeImage adds an image under its source name and a
+	// rewrite then renames that index entry in place
+	groups := groupImageJobsBySource(jobs)
+	queue := make(chan []imageJob)
+
+	var wg sync.WaitGroup
+	for range min(concurrency, len(groups)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for group := range queue {
+				for _, j := range group {
+					if err := runJob(j); err != nil {
+						fail(err)
+					}
+				}
+			}
+		}()
+	}
+	for _, group := range groups {
+		queue <- group
+	}
+	close(queue)
+	wg.Wait()
+	return firstErr
+}
+
+// groupImageJobsBySource partitions jobs by the store reference
+func groupImageJobsBySource(jobs []imageJob) [][]imageJob {
+	var groups [][]imageJob
+	index := make(map[string]int, len(jobs))
+	for _, j := range jobs {
+		key := imageJobSourceKey(j.img.Name)
+		i, ok := index[key]
+		if !ok {
+			i = len(groups)
+			index[key] = i
+			groups = append(groups, nil)
+		}
+		groups[i] = append(groups[i], j)
+	}
+	return groups
+}
+
+func imageJobSourceKey(name string) string {
+	r, err := goname.ParseReference(name)
+	if err != nil {
+		return name
+	}
+	if d, ok := r.(goname.Digest); ok {
+		if tag, ok := digestRefTag(d); ok {
+			r = tag
+		}
+	}
+	return reference.NormalizeContainerd(r.Name())
 }
 
 // fileJob is the fully-resolved set of inputs needed to store a single

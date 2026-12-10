@@ -1020,6 +1020,65 @@ func (o *OCI) RemoveFromIndex(ref string) {
 	o.nameMap.Delete(ref)
 }
 
+// Descriptors returns a copy of every index descriptor for which match
+// returns true, with annotations deep-copied so callers can hold them across
+// later index changes.
+func (o *OCI) Descriptors(match func(ocispec.Descriptor) bool) ([]ocispec.Descriptor, error) {
+	o.lock()
+	defer o.mu.Unlock()
+
+	if err := o.loadIndexLocked(); err != nil {
+		return nil, err
+	}
+
+	var out []ocispec.Descriptor
+	o.nameMap.Range(func(_, value any) bool {
+		d := value.(ocispec.Descriptor)
+		if match(d) {
+			d.Annotations = maps.Clone(d.Annotations)
+			out = append(out, d)
+		}
+		return true
+	})
+	return out, nil
+}
+
+// The index is saved once, durably, and only when something was added.
+func (o *OCI) AddIndexIfAbsent(descs ...ocispec.Descriptor) (int, error) {
+	type entry struct {
+		key  string
+		desc ocispec.Descriptor
+	}
+	entries := make([]entry, 0, len(descs))
+	for _, d := range descs {
+		if _, ok := d.Annotations[ocispec.AnnotationRefName]; !ok {
+			return 0, fmt.Errorf("descriptor must contain a reference from the annotation: %s", ocispec.AnnotationRefName)
+		}
+		key, ok, err := nameMapKey(d.Annotations[ocispec.AnnotationRefName], d.Annotations[consts.KindAnnotationName])
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			d.Annotations = maps.Clone(d.Annotations)
+			entries = append(entries, entry{key: key, desc: d})
+		}
+	}
+
+	o.lock()
+	defer o.mu.Unlock()
+
+	added := 0
+	for _, e := range entries {
+		if _, loaded := o.nameMap.LoadOrStore(e.key, e.desc); !loaded {
+			added++
+		}
+	}
+	if added == 0 {
+		return 0, nil
+	}
+	return added, o.saveIndexLocked(true)
+}
+
 // UpdateAnnotations locates every descriptor for which match returns true,
 // replaces its annotations with a copy that has had apply run over it, and
 // persists the index, returning the number matched. The whole pass runs as
@@ -1034,7 +1093,13 @@ func (o *OCI) UpdateAnnotations(match func(ocispec.Descriptor) bool, apply func(
 		return 0, err
 	}
 
-	matched := 0
+	// Collect every update before touching nameMap so rewrites don't collide
+	type update struct {
+		oldKey, newKey any
+		desc           ocispec.Descriptor
+	}
+	var updates []update
+	var rangeErr error
 	o.nameMap.Range(func(key, value interface{}) bool {
 		d := value.(ocispec.Descriptor)
 		if !match(d) {
@@ -1044,15 +1109,38 @@ func (o *OCI) UpdateAnnotations(match func(ocispec.Descriptor) bool, apply func(
 		maps.Copy(cp, d.Annotations)
 		apply(cp)
 		d.Annotations = cp
-		o.nameMap.Store(key, d)
-		matched++
+
+		// Re-key when apply changed the ref name (a rewrite).
+		newKey := key
+		k, ok, err := nameMapKey(cp[ocispec.AnnotationRefName], cp[consts.KindAnnotationName])
+		if err != nil {
+			rangeErr = err
+			return false
+		}
+		if ok {
+			newKey = k
+		}
+		updates = append(updates, update{oldKey: key, newKey: newKey, desc: d})
 		return true
 	})
-
-	if matched == 0 {
+	if rangeErr != nil {
+		return 0, rangeErr
+	}
+	if len(updates) == 0 {
 		return 0, nil
 	}
-	return matched, o.saveIndexLocked(true)
+
+	for _, u := range updates {
+		if u.newKey != u.oldKey {
+			o.nameMap.Delete(u.oldKey)
+		}
+	}
+	// An entry already stored under a new key is replaced, matching
+	// AddIndex's last-write-wins semantics for an existing name.
+	for _, u := range updates {
+		o.nameMap.Store(u.newKey, u.desc)
+	}
+	return len(updates), o.saveIndexLocked(true)
 }
 
 // ResolvePath returns the absolute path for a given relative path within the OCI root
