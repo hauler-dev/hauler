@@ -2414,6 +2414,39 @@ func TestRunImageJobs_CancelledJobsDoNotLogResolvingImage(t *testing.T) {
 	}
 }
 
+// TestRunImageJobs_JobsAfterFailureNeverStart verifies that once a job fails,
+// jobs still waiting behind it are skipped before any progress setup, both
+// when they share the failed job's source group and when they're in a group
+// of their own. concurrency=1 makes the order deterministic.
+func TestRunImageJobs_JobsAfterFailureNeverStart(t *testing.T) {
+	host, remoteOpts := newTestRegistry(t)
+	seedImage(t, host, "good", "t", remoteOpts...)
+	bad := host + "/bad:t"
+
+	cases := map[string]struct {
+		next   string
+		marker string // appears in progress output only if next was started
+	}{
+		"same source":      {next: bad + "@sha256:" + strings.Repeat("a", 64), marker: "@sha256:"},
+		"different source": {next: host + "/good:t", marker: "/good:t"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := newTestStore(t)
+			buf := &syncBuffer{}
+			jobs := []imageJob{{img: v1.Image{Name: bad}}, {img: v1.Image{Name: tc.next}}}
+
+			err := runImageJobs(newTestContext(t), s, jobs, 1, defaultRootOpts(s.Root), defaultCliOpts(), log.NewRenderer(buf))
+			if err == nil || errors.Is(err, context.Canceled) {
+				t.Fatalf("runImageJobs error = %v, want the first job's own failure", err)
+			}
+			if out := buf.String(); strings.Contains(out, tc.marker) {
+				t.Errorf("job [%s] was started after an earlier job failed; output:\n%s", tc.next, out)
+			}
+		})
+	}
+}
+
 // TestSyncImages_IndexCompletenessUnderParallelAdds builds 20 images, syncs
 // them at concurrency=8, and asserts the store's on-disk index.json (not
 // just the in-memory nameMap) contains all 20 entries after re-opening the
@@ -3042,36 +3075,42 @@ func TestRunImageJobs_AuditVerifiedFlag(t *testing.T) {
 // goroutine actually returns an error -- matching the "even when its job
 // errors out" case the deferred progress.Finished exists to cover.
 //
-// concurrency=1 makes the ordering deterministic: errgroup.SetLimit(1) runs the
-// jobs in slice order, so every frame naming the good image is drawn after the
-// bad one finished. If Finished were skipped, the bad ref would reappear in
-// each of those frames.
+// Jobs after the failure are never started, so the test owns the progress
+// session (as runChartJobs does) and begins a row of its own once the run has
+// returned. If Finished were skipped, the bad ref would reappear in that frame.
 func TestRunImageJobs_VerifyFailureClearsProgressRow(t *testing.T) {
 	host, remoteOpts := newTestRegistry(t)
 	bad := seedImage(t, host, "badsig", "v1", remoteOpts...)
 	seedCosignV2Artifacts(t, host, "badsig", bad, remoteOpts...)
-	seedImage(t, host, "goodimage", "v1", remoteOpts...)
 
 	badRef := host + "/badsig:v1"
-	goodRef := host + "/goodimage:v1"
+	const nextRow = "next-row"
 	jobs := []imageJob{
 		{img: v1.Image{Name: badRef}, needsPubKey: true, key: writeTestPubKey(t), excludeExtras: true},
-		{img: v1.Image{Name: goodRef}, excludeExtras: true},
 	}
 
 	s := newTestStore(t)
 	var buf bytes.Buffer
-	if err := runImageJobs(newTestContext(t), s, jobs, 1, defaultRootOpts(s.Root), defaultCliOpts(), log.NewRenderer(&buf)); err == nil {
-		t.Fatal("runImageJobs succeeded despite a verification failure; expected the default fail-the-run behavior")
+	progress := log.NewRenderer(&buf)
+	progress.Start()
+	err := runRemoteImageJobsWith(newTestContext(t), s, jobs, 1, defaultRootOpts(s.Root), defaultCliOpts(), progress, log.NewLogger(progress))
+	progress.Began(nextRow)
+	progress.Finished(nextRow)
+	progress.Stop()
+	if err == nil {
+		t.Fatal("runRemoteImageJobsWith succeeded despite a verification failure; expected the default fail-the-run behavior")
 	}
 
 	out := buf.String()
-	firstGood := strings.Index(out, goodRef)
-	if firstGood == -1 {
-		t.Fatalf("the good image never reached the progress display; full output:\n%s", out)
+	if !strings.Contains(out, badRef) {
+		t.Fatalf("the bad image never reached the progress display; full output:\n%s", out)
 	}
-	if last := strings.LastIndex(out, badRef); last > firstGood {
-		t.Errorf("%q is still drawn after the good image started; its progress row was never cleared\nfull output:\n%s", badRef, out)
+	firstNext := strings.Index(out, nextRow)
+	if firstNext == -1 {
+		t.Fatalf("the next row never reached the progress display; full output:\n%s", out)
+	}
+	if last := strings.LastIndex(out, badRef); last > firstNext {
+		t.Errorf("%q is still drawn after its job failed; its progress row was never cleared\nfull output:\n%s", badRef, out)
 	}
 }
 
@@ -3296,13 +3335,9 @@ func TestRunImageJobs_CancelledVerifyIsNotReportedAsSignatureFailure(t *testing.
 }
 
 // TestRunImageJobs_AlreadyCancelledContext covers requirement 3's
-// both-ignore-errors-settings case directly: an already-cancelled context
-// makes storeImage's own early ctx.Err() check fire (add.go, before any
-// ignoreErrors branching) for the job that needs no verification, and makes
-// resolveAndVerify's pinDigest -> retry.Operation observe ctx.Err() before its
-// first attempt for the job that does. logVerifyFailure treats that
-// context.Canceled as an always-propagate case regardless of ignoreErrors, so
-// both jobs fail and nothing is stored either way.
+// both-ignore-errors-settings case directly: with an already-cancelled context
+// runRemoteImageJobsWith dispatches no jobs at all, so it must report the
+// context's own error rather than nil, and nothing is stored either way.
 //
 // This is deliberately not a job-triggers-cancellation-of-another-job test:
 // per TestRunImageJobs_CancelledVerifyIsNotReportedAsSignatureFailure's doc,
@@ -3330,8 +3365,8 @@ func TestRunImageJobs_AlreadyCancelledContext(t *testing.T) {
 			ctx, cancel := context.WithCancel(zl.WithContext(context.Background()))
 			cancel()
 
-			if err := runImageJobs(ctx, s, jobs, 2, defaultRootOpts(s.Root), ro, nil); err == nil {
-				t.Fatal("runImageJobs succeeded against an already-cancelled context")
+			if err := runImageJobs(ctx, s, jobs, 2, defaultRootOpts(s.Root), ro, nil); !errors.Is(err, context.Canceled) {
+				t.Fatalf("runImageJobs error = %v, want context.Canceled", err)
 			}
 			if got := countArtifactsInStore(t, s); got != 0 {
 				t.Fatalf("store holds %d artifacts, want 0; an already-cancelled run must not store anything", got)

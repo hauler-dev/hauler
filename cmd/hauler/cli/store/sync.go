@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -1173,10 +1172,9 @@ func runImageJobs(ctx context.Context, s *store.Layout, jobs []imageJob, concurr
 }
 
 // runRemoteImageJobsWith stores remote image jobs concurrently, bounded by
-// concurrency workers, with jobs that share a source ref run one at a time
-// (see groupImageJobsBySource), inside a progress session the caller already started (or nil)
-// and against a baseLogger the caller already derived. It never calls
-// Start/Stop, so one caller can span a single session across several phases.
+// concurrency, with jobs that share a source ref run one at a time (see
+// groupImageJobsBySource), inside a progress session the caller already
+// started (or nil) and against a baseLogger the caller already derived.
 // jobs must be remote-only -- runImageJobs runs the local Docker pass itself,
 // before the session opens.
 //
@@ -1184,8 +1182,10 @@ func runImageJobs(ctx context.Context, s *store.Layout, jobs []imageJob, concurr
 // warns and returns nil, so no job ever fails the run; otherwise the first
 // failing job cancels the shared derived context, which every other in-flight
 // storeImage call observes via content.OCI.WriteBlob's context-aware writes,
-// and the run returns that one real error, not an aggregate. Jobs still
-// queued after that are picked up and abort on the cancelled context.
+// and g.Wait() returns that one real error, not an aggregate. Jobs that haven't
+// started by then are skipped. If the caller's own ctx is cancelled, the run
+// returns an error even when no job reported one, since jobs may have been
+// skipped.
 //
 // Each job resolves, verifies, and stores in one goroutine rather than across
 // separate passes, so verification runs at the same concurrency as the pulls
@@ -1196,7 +1196,7 @@ func runRemoteImageJobsWith(ctx context.Context, s *store.Layout, jobs []imageJo
 	}
 
 	// The cache is per-call rather than per-run so its lifetime is bracketed by
-	// the wg.Wait() below: Verifier.Close must not run while a Verify is still
+	// the g.Wait() below: Verifier.Close must not run while a Verify is still
 	// in flight. One call covers one document's images, which is where the
 	// sharing matters -- a Rancher manifest's 880 images build trust material
 	// once between them, not 880 times. A manifest file holding several Images
@@ -1206,23 +1206,13 @@ func runRemoteImageJobsWith(ctx context.Context, s *store.Layout, jobs []imageJo
 
 	ignoreErrors := flags.ShouldIgnoreErrors(ro)
 
-	gctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	var (
-		firstErr error
-		errOnce  sync.Once
-	)
-	fail := func(err error) {
-		errOnce.Do(func() {
-			firstErr = err
-			cancel(err)
-		})
-	}
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(concurrency)
 
 	runJob := func(j imageJob) error {
-		// Began is called here, when a worker actually picks the job
-		// up, not when it's queued, so a job waiting behind another
-		// in its group (or for a free worker) isn't drawn as in
+		// Began is called here, when the job actually starts, not when
+		// its group is dispatched, so a job waiting behind another in
+		// its group (or for a free concurrency slot) isn't drawn as in
 		// flight.
 		//
 		// Finished is deferred so the verify-failure return below
@@ -1266,29 +1256,28 @@ func runRemoteImageJobsWith(ctx context.Context, s *store.Layout, jobs []imageJo
 	// Jobs for the same source ref run one at a time and different sources run
 	// in parallel. storeImage adds an image under its source name and a
 	// rewrite then renames that index entry in place
-	groups := groupImageJobsBySource(jobs)
-	queue := make(chan []imageJob)
-
-	var wg sync.WaitGroup
-	for range min(concurrency, len(groups)) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for group := range queue {
-				for _, j := range group {
-					if err := runJob(j); err != nil {
-						fail(err)
-					}
+	for _, group := range groupImageJobsBySource(jobs) {
+		if gctx.Err() != nil {
+			break
+		}
+		g.Go(func() error {
+			for _, j := range group {
+				// Also covers a group whose g.Go call was waiting for a
+				// slot when the context was cancelled.
+				if err := gctx.Err(); err != nil {
+					return err
+				}
+				if err := runJob(j); err != nil {
+					return err
 				}
 			}
-		}()
+			return nil
+		})
 	}
-	for _, group := range groups {
-		queue <- group
+	if err := g.Wait(); err != nil {
+		return err
 	}
-	close(queue)
-	wg.Wait()
-	return firstErr
+	return ctx.Err()
 }
 
 // groupImageJobsBySource partitions jobs by the store reference
