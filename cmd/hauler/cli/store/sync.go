@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -1196,7 +1197,7 @@ func runRemoteImageJobsWith(ctx context.Context, s *store.Layout, jobs []imageJo
 	}
 
 	// The cache is per-call rather than per-run so its lifetime is bracketed by
-	// the g.Wait() below: Verifier.Close must not run while a Verify is still
+	// the wg.Wait() below: Verifier.Close must not run while a Verify is still
 	// in flight. One call covers one document's images, which is where the
 	// sharing matters -- a Rancher manifest's 880 images build trust material
 	// once between them, not 880 times. A manifest file holding several Images
