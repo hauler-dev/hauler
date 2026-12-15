@@ -167,6 +167,68 @@ func TestCopyCmd_Registry(t *testing.T) {
 	}
 }
 
+func TestRewriteCopyReference(t *testing.T) {
+	const target = "mirror.example:5000/prefix"
+	const digest = "sha256:" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	cases := []struct {
+		name, destination, stored, qualified, want string
+	}{
+		{
+			"dotted repository prefix", "ghcr.io/org/app:v1", "ghcr.io/org/app:v1",
+			"source.example:5000/ghcr.io/org/app:v1", target + "/ghcr.io/org/app:v1",
+		},
+		{
+			"digest derives from same stored path", "ghcr.io/org/app@" + digest, "ghcr.io/org/app:v1",
+			"source.example:5000/ghcr.io/org/app:v1", target + "/ghcr.io/org/app@" + digest,
+		},
+		{
+			"legacy stored host without matching repository", "source.example/org/app:v1", "source.example/org/app:v1",
+			"source.example/org/app:v1", target + "/org/app:v1",
+		},
+		{
+			"legacy without qualified metadata", "source.example/org/app:v1", "source.example/org/app:v1",
+			"", target + "/org/app:v1",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := rewriteCopyReference(tc.destination, tc.stored, tc.qualified, target)
+			if err != nil || got != tc.want {
+				t.Fatalf("rewriteCopyReference returned %q, %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCopyCmd_RegistryPreservesDottedRepositoryPrefix(t *testing.T) {
+	ctx := newTestContext(t)
+	const repo = "ghcr.io/org/app"
+	const tag = "v1"
+	srcHost, _ := newLocalhostRegistry(t)
+	seedImage(t, srcHost, repo, tag)
+
+	s := newTestStore(t)
+	rso := defaultRootOpts(s.Root)
+	ro := defaultCliOpts()
+	if err := storeImage(ctx, s, v1.Image{Name: srcHost + "/" + repo + ":" + tag}, "", false, rso, ro, "", "", false); err != nil {
+		t.Fatalf("storeImage: %v", err)
+	}
+
+	dstHost, dstOpts := newTestRegistry(t)
+	o := &flags.CopyOpts{StoreRootOpts: rso, PlainHTTP: true}
+	if err := CopyCmd(ctx, o, s, "registry://"+dstHost, ro); err != nil {
+		t.Fatalf("CopyCmd registry: %v", err)
+	}
+
+	dstRef, err := goname.NewTag(dstHost+"/"+repo+":"+tag, goname.Insecure)
+	if err != nil {
+		t.Fatalf("goname.NewTag: %v", err)
+	}
+	if _, err := remote.Get(dstRef, dstOpts...); err != nil {
+		t.Fatalf("image not found under the preserved repository path %s: %v", dstRef, err)
+	}
+}
+
 // A bad --ca-file must fail the copy, and --insecure must win by never reading it.
 func TestCopyCmd_Registry_CaFile(t *testing.T) {
 	ctx := newTestContext(t)
