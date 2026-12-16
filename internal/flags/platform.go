@@ -7,7 +7,7 @@ import (
 	gv1 "github.com/google/go-containerregistry/pkg/v1"
 )
 
-// ParsePlatform validates one os/arch[/variant] --platform value so every command rejects bad input with the same error
+// ParsePlatform validates one os/arch[/variant] --platform value for store extract
 func ParsePlatform(s string) (*gv1.Platform, error) {
 	if strings.Contains(s, ",") {
 		return nil, fmt.Errorf("invalid --platform [%s]... only one platform is supported", s)
