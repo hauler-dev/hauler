@@ -3,19 +3,20 @@ package store
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 
 	goname "github.com/google/go-containerregistry/pkg/name"
 	gv1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
+	"github.com/google/go-containerregistry/pkg/v1/partial"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	gvtypes "github.com/google/go-containerregistry/pkg/v1/types"
+	digest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"hauler.dev/go/hauler/v2/internal/flags"
@@ -94,9 +95,10 @@ func isContainerImageManifest(m ocispec.Manifest) bool {
 	return false
 }
 
-// refMatches reports whether a stored ref is want itself or ends with it after a /, so nginx:1.25 never matches nginx:1.25-alpine
-func refMatches(stored, want string) bool {
-	return stored == want || strings.HasSuffix(stored, "/"+want)
+// imageMatch is a container image found by the walk, written to a tar once every match resolves
+type imageMatch struct {
+	reference string
+	desc      ocispec.Descriptor
 }
 
 func ExtractCmd(ctx context.Context, o *flags.ExtractOpts, s *store.Layout, ref string, ro *flags.CliRootOpts) error {
@@ -117,28 +119,20 @@ func ExtractCmd(ctx context.Context, o *flags.ExtractOpts, s *store.Layout, ref 
 		return err
 	}
 
-	// use the repository from the context and the identifier from the reference... digests are stored as repo@sha256:...
-	sep := ":"
-	if _, ok := r.(goname.Digest); ok {
-		sep = "@"
-	}
-	repo := r.Context().RepositoryStr() + sep + r.Identifier()
+	// use the repository from the context and the identifier from the reference
+	repo := r.Context().RepositoryStr() + ":" + r.Identifier()
 
-	// add stores a repo:tag@sha256 ref under its tag, so also match the tag form when the stored digest agrees
-	tagged, taggedDigest := "", ""
+	// a digest ref matches its repo stored by tag or by digest when the stored digest agrees (i.e. repo@sha256:... or repo:tag@sha256:...)
+	wantDigest := ""
 	if d, ok := r.(goname.Digest); ok {
-		if t, ok := digestRefTag(d); ok {
-			tagged, taggedDigest = t.Context().RepositoryStr()+":"+t.TagStr(), d.DigestStr()
-		}
+		repo, wantDigest = d.Context().RepositoryStr(), d.DigestStr()
 	}
 
 	found := false
-	var imageRefs []string
-	imageDescs := map[string][]ocispec.Descriptor{}
+	var images []imageMatch
 	var extracted []string
 	if err := s.Walk(func(reference string, desc ocispec.Descriptor) error {
-		refName := desc.Annotations[ocispec.AnnotationRefName]
-		if !refMatches(refName, repo) && (tagged == "" || !refMatches(refName, tagged) || desc.Digest.String() != taggedDigest) {
+		if !strings.Contains(reference, repo) || (wantDigest != "" && desc.Digest.String() != wantDigest) {
 			return nil
 		}
 
@@ -188,12 +182,9 @@ func ExtractCmd(ctx context.Context, o *flags.ExtractOpts, s *store.Layout, ref 
 			}
 		}
 
-		// Container images are written after the walk, since one ref can be stored as both an index and a single platform image
+		// Container images are written as tars after the walk, so no tar is written unless every matched image resolves
 		if isContainerImageManifest(m) {
-			if _, ok := imageDescs[refName]; !ok {
-				imageRefs = append(imageRefs, refName)
-			}
-			imageDescs[refName] = append(imageDescs[refName], desc)
+			images = append(images, imageMatch{reference: reference, desc: desc})
 			return nil
 		}
 
@@ -220,25 +211,14 @@ func ExtractCmd(ctx context.Context, o *flags.ExtractOpts, s *store.Layout, ref 
 	}
 
 	// Container images are written as a docker load compatible tar with one platform
-	if len(imageRefs) > 0 {
-		p, err := layout.FromPath(s.Root)
+	if len(images) > 0 {
+		digests, err := extractImageTars(ctx, o, s.Root, platform, images)
 		if err != nil {
-			return fmt.Errorf("failed to open store [%s]: %w", s.Root, err)
+			return err
 		}
-		root, err := p.ImageIndex()
-		if err != nil {
-			return fmt.Errorf("failed to read store index: %w", err)
-		}
-		written := map[string]string{}
-		for _, imageRef := range imageRefs {
-			desc, err := extractImageTar(ctx, o, root, platform, imageRef, imageDescs[imageRef], written)
-			if err != nil {
-				return err
-			}
-			extracted = append(extracted, desc.Digest.String())
-		}
+		extracted = append(extracted, digests...)
 	}
-	if platform != nil && len(imageRefs) == 0 {
+	if platform != nil && len(images) == 0 {
 		l.Warnf("--platform is ignored for [%s]... it only applies to container images", ref)
 	}
 
@@ -253,80 +233,79 @@ func ExtractCmd(ctx context.Context, o *flags.ExtractOpts, s *store.Layout, ref 
 	return nil
 }
 
-// platformMismatchError marks a store entry with no platform matching the request, so another entry for the same ref can be tried
-type platformMismatchError struct{ msg string }
-
-func (e *platformMismatchError) Error() string { return e.msg }
-
-// extractImageTar writes one platform of a container image ref to a docker load compatible tar and returns the store entry it used, preferring an index over a single platform image stored under the same ref
-func extractImageTar(ctx context.Context, o *flags.ExtractOpts, root gv1.ImageIndex, platform *gv1.Platform, ref string, descs []ocispec.Descriptor, written map[string]string) (ocispec.Descriptor, error) {
+// extractImageTars resolves one platform of every matched image, then writes each to its own docker load compatible tar and returns the store digests used
+func extractImageTars(ctx context.Context, o *flags.ExtractOpts, storeDir string, platform *gv1.Platform, images []imageMatch) ([]string, error) {
 	l := log.FromContext(ctx)
 
-	descs = slices.Clone(descs)
-	slices.SortStableFunc(descs, func(a, b ocispec.Descriptor) int {
-		switch ai, bi := isIndexMediaType(a.MediaType), isIndexMediaType(b.MediaType); {
-		case ai && !bi:
-			return -1
-		case !ai && bi:
-			return 1
+	if len(images) > 1 {
+		l.Infof("found %d matching images:", len(images))
+		for _, m := range images {
+			l.Infof("  - [%s]", formatReference(m.reference, m.desc.Annotations[consts.KindAnnotationName]))
 		}
-		return 0
-	})
-	if len(descs) > 1 {
-		l.Debugf("image [%s] is in the store [%d] times... trying the index first", ref, len(descs))
 	}
 
-	var desc ocispec.Descriptor
-	var img gv1.Image
-	var firstErr error
-	for _, d := range descs {
-		i, err := resolveStoreImage(ctx, root, platform, ref, d)
-		if err == nil {
-			desc, img = d, i
-			break
-		}
-		var mismatch *platformMismatchError
-		if !errors.As(err, &mismatch) {
-			return d, err
-		}
-		if firstErr == nil {
-			firstErr = err
-		}
-	}
-	if img == nil {
-		return desc, firstErr
-	}
-
-	name := imageFullName(ref, desc)
-	tagRef, err := imageTarRef(name)
+	p, err := layout.FromPath(storeDir)
 	if err != nil {
-		return desc, fmt.Errorf("failed to parse image name [%s]: %w", name, err)
+		return nil, fmt.Errorf("failed to open store [%s]: %w", storeDir, err)
+	}
+	root, err := p.ImageIndex()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read store index: %w", err)
 	}
 
-	out := filepath.Join(o.DestinationDir, imageTarName(name))
-	if prev, ok := written[out]; ok {
-		return desc, fmt.Errorf("images [%s] and [%s] both extract to [%s]... use a more specific reference", prev, ref, out)
+	type imageTar struct {
+		name string
+		desc ocispec.Descriptor
+		ref  goname.Reference
+		img  gv1.Image
 	}
-	written[out] = ref
+	var tars []imageTar
+	written := map[string]imageTar{}
+	for _, m := range images {
+		name := imageFullName(m.desc.Annotations[ocispec.AnnotationRefName], m.desc)
+		tagRef, err := imageTarRef(name)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse image name [%s]: %w", name, err)
+		}
+		t := imageTar{name: name, desc: m.desc, ref: tagRef}
+		out := filepath.Join(o.DestinationDir, imageTarName(name))
+		if prev, ok := written[out]; ok {
+			return nil, fmt.Errorf("images [%s@%s] and [%s@%s] both extract to [%s]... use a digest reference to select one (i.e. %s@%s)", prev.name, prev.desc.Digest, name, m.desc.Digest, out, tagRef.Context().Name(), m.desc.Digest)
+		}
+		written[out] = t
+		tars = append(tars, t)
+	}
+	for i := range tars {
+		img, err := resolveStoreImage(ctx, root, platform, tars[i].name, tars[i].desc)
+		if err != nil {
+			return nil, err
+		}
+		tars[i].img = img
+	}
 
 	if o.DestinationDir != "" {
 		if err := os.MkdirAll(o.DestinationDir, 0o755); err != nil {
-			return desc, fmt.Errorf("failed to create output directory [%s]: %w", o.DestinationDir, err)
+			return nil, fmt.Errorf("failed to create output directory [%s]: %w", o.DestinationDir, err)
 		}
 	}
-	if err := writeImageTar(out, tagRef, img); err != nil {
-		return desc, fmt.Errorf("failed to write image tar [%s]: %w", out, err)
-	}
 
-	plat := "unknown"
-	if cf, err := img.ConfigFile(); err == nil && cf.Platform() != nil {
-		plat = cf.Platform().String()
+	var digests []string
+	for _, t := range tars {
+		out := filepath.Join(o.DestinationDir, imageTarName(t.name))
+		if err := writeImageTar(out, t.ref, t.img); err != nil {
+			return nil, fmt.Errorf("failed to write image tar [%s]: %w", out, err)
+		}
+		plat := "unknown"
+		if cf, err := t.img.ConfigFile(); err == nil && cf.Platform() != nil {
+			plat = cf.Platform().String()
+		}
+		l.Infof("extracted image [%s] for platform [%s] to [%s]", t.name, plat, out)
+		digests = append(digests, t.desc.Digest.String())
 	}
-	l.Infof("extracted image [%s] for platform [%s] to [%s]", ref, plat, out)
-	return desc, nil
+	return digests, nil
 }
 
-// resolveStoreImage returns the image for one store entry, picking a platform from an index, and a platformMismatchError when none fits
+// resolveStoreImage returns the image for one store entry, picking one platform from an index
 func resolveStoreImage(ctx context.Context, root gv1.ImageIndex, platform *gv1.Platform, ref string, desc ocispec.Descriptor) (gv1.Image, error) {
 	h, err := gv1.NewHash(desc.Digest.String())
 	if err != nil {
@@ -362,25 +341,22 @@ func resolveStoreImage(ctx context.Context, root gv1.ImageIndex, platform *gv1.P
 		return nil, fmt.Errorf("failed to select platform for [%s]: %w", ref, err)
 	}
 	if img == nil {
-		return nil, &platformMismatchError{fmt.Sprintf("image [%s] has no platform matching [%s]... available platform(s) [%s]%s", ref, want, strings.Join(available, ", "), hint)}
+		return nil, fmt.Errorf("image [%s] has no platform matching [%s]... available platform(s) [%s]%s", ref, want, strings.Join(available, ", "), hint)
 	}
 	return img, nil
 }
 
 // writeImageTar writes the tar to a temp file beside out and renames it into place, so a failed write never leaves a partial tar under the final name
 func writeImageTar(out string, ref goname.Reference, img gv1.Image) error {
-	f, err := os.CreateTemp(filepath.Dir(out), "."+filepath.Base(out)+".*.tmp")
+	// created with the same mode as extracted files (internal/mapper/filestore.go) so the umask applies
+	tmp := filepath.Join(filepath.Dir(out), "."+filepath.Base(out)+".tmp")
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
 	defer os.Remove(tmp)
 
-	if err := tarball.Write(ref, img, f); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Chmod(0o644); err != nil {
+	if err := tarball.Write(ref, verifiedImage{img}, f); err != nil {
 		f.Close()
 		return err
 	}
@@ -392,6 +368,75 @@ func writeImageTar(out string, ref goname.Reference, img gv1.Image) error {
 		return err
 	}
 	return os.Rename(tmp, out)
+}
+
+// verifiedImage checks the config and every layer against its digest while the tar is written, like extracted files and charts are checked
+type verifiedImage struct{ gv1.Image }
+
+func (v verifiedImage) RawConfigFile() ([]byte, error) {
+	b, err := v.Image.RawConfigFile()
+	if err != nil {
+		return nil, err
+	}
+	// the manifest holds the expected digest... ggcr computes ConfigName by hashing the config itself
+	m, err := v.Image.Manifest()
+	if err != nil {
+		return nil, err
+	}
+	if want, got := m.Config.Digest, digest.FromBytes(b); got.String() != want.String() {
+		return nil, fmt.Errorf("digest mismatch for image config... expected [%s] but got [%s]", want, got)
+	}
+	return b, nil
+}
+
+func (v verifiedImage) Layers() ([]gv1.Layer, error) {
+	layers, err := v.Image.Layers()
+	if err != nil {
+		return nil, err
+	}
+	verified := make([]gv1.Layer, len(layers))
+	for i, l := range layers {
+		verified[i] = verifiedLayer{l}
+	}
+	return verified, nil
+}
+
+// verifiedLayer fails the read of a layer whose content doesn't match its digest
+type verifiedLayer struct{ gv1.Layer }
+
+// Descriptor keeps the stored layer descriptor (i.e. foreign layer urls) that embedding would otherwise hide
+func (l verifiedLayer) Descriptor() (*gv1.Descriptor, error) {
+	return partial.Descriptor(l.Layer)
+}
+
+func (l verifiedLayer) Compressed() (io.ReadCloser, error) {
+	want, err := l.Layer.Digest()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := l.Layer.Compressed()
+	if err != nil {
+		return nil, err
+	}
+	return &verifyingReader{ReadCloser: rc, want: want.String(), digester: digest.Canonical.Digester()}, nil
+}
+
+// verifyingReader hashes everything read and fails at the end when the hash doesn't match want
+type verifyingReader struct {
+	io.ReadCloser
+	want     string
+	digester digest.Digester
+}
+
+func (r *verifyingReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	r.digester.Hash().Write(p[:n])
+	if err == io.EOF {
+		if got := r.digester.Digest().String(); got != r.want {
+			return n, fmt.Errorf("digest mismatch for image layer... expected [%s] but got [%s]", r.want, got)
+		}
+	}
+	return n, err
 }
 
 // selectPlatformImage returns the first image in idx (or a nested index) matching want, or nil when none match
@@ -463,7 +508,7 @@ func checkImagePlatform(img gv1.Image, ref string, want gv1.Platform) error {
 		return fmt.Errorf("failed to read image config [%s]: %w", ref, err)
 	}
 	if got := cf.Platform(); got != nil && !platformMatches(*got, want) {
-		return &platformMismatchError{fmt.Sprintf("image [%s] has platform [%s]... does not match --platform [%s]", ref, got, &want)}
+		return fmt.Errorf("image [%s] has platform [%s]... does not match --platform [%s]", ref, got, &want)
 	}
 	return nil
 }

@@ -10,7 +10,6 @@ import (
 
 	ccontent "github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/remotes"
-	digest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/pkg/errors"
 
@@ -116,63 +115,14 @@ func (s *pusher) Push(ctx context.Context, desc ocispec.Descriptor) (ccontent.Wr
 		return content.NewIoContentWriter(uw, content.WithOutputHash(desc.Digest.String())), nil
 	}
 
-	// Create the file (written to a temp file beside it and renamed into place on Close once verified)
-	f, err := newFileWriteCloser(fullFileName, desc.Digest)
+	// Create the file
+	f, err := os.OpenFile(fullFileName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
 		return nil, errors.Wrap(err, fmt.Sprintf("creating file %s", fullFileName))
 	}
 
 	w := content.NewIoContentWriter(f, content.WithOutputHash(desc.Digest.String()))
 	return w, nil
-}
-
-// fileWriteCloser writes to a temp file beside path and renames it into place on Close only when the content matches its digest, so a failed extract never leaves a partial file under the final name
-type fileWriteCloser struct {
-	path     string
-	expected digest.Digest
-	digester digest.Digester
-	tmp      *os.File
-}
-
-func newFileWriteCloser(path string, expected digest.Digest) (*fileWriteCloser, error) {
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return nil, err
-	}
-	return &fileWriteCloser{path: path, expected: expected, digester: digest.Canonical.Digester(), tmp: tmp}, nil
-}
-
-func (f *fileWriteCloser) Write(p []byte) (int, error) {
-	n, err := f.tmp.Write(p)
-	if n > 0 {
-		f.digester.Hash().Write(p[:n])
-	}
-	return n, err
-}
-
-func (f *fileWriteCloser) Close() error {
-	tmpPath := f.tmp.Name()
-	defer os.Remove(tmpPath)
-
-	if err := f.tmp.Chmod(0o644); err != nil {
-		f.tmp.Close()
-		return err
-	}
-	if err := f.tmp.Sync(); err != nil {
-		f.tmp.Close()
-		return err
-	}
-	if err := f.tmp.Close(); err != nil {
-		return err
-	}
-
-	// Never replace the destination with an incomplete or unverified file.
-	if f.expected != "" {
-		if got := f.digester.Digest(); got != f.expected {
-			return fmt.Errorf("digest mismatch for [%s]... expected [%s] but got [%s]", f.path, f.expected, got)
-		}
-	}
-	return os.Rename(tmpPath, f.path)
 }
 
 type nopCloser struct {

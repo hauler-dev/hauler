@@ -420,47 +420,6 @@ func TestPush_RawFileUnaffected(t *testing.T) {
 	}
 }
 
-// TestPush_PartialFileLeavesDestinationUntouched confirms a file write that stops partway never replaces an existing file or leaves a temp file behind.
-func TestPush_PartialFileLeavesDestinationUntouched(t *testing.T) {
-	fileBytes := []byte("hello world")
-	root := t.TempDir()
-	existing := filepath.Join(root, "hello.txt")
-	if err := os.WriteFile(existing, []byte("previous"), 0o644); err != nil {
-		t.Fatalf("failed to seed existing file: %v", err)
-	}
-
-	p := newTestPusher(t, root)
-	desc := ocispec.Descriptor{
-		Digest: digest.FromBytes(fileBytes),
-		Size:   int64(len(fileBytes)),
-		Annotations: map[string]string{
-			ocispec.AnnotationTitle: "hello.txt",
-		},
-	}
-
-	w, err := p.Push(context.Background(), desc)
-	if err != nil {
-		t.Fatalf("Push failed: %v", err)
-	}
-	if _, err := w.Write(fileBytes[:5]); err != nil {
-		t.Fatalf("Write failed: %v", err)
-	}
-	if err := w.Close(); err == nil {
-		t.Fatal("expected a digest mismatch error from Close, got nil")
-	}
-
-	if got, err := os.ReadFile(existing); err != nil || string(got) != "previous" {
-		t.Errorf("existing file was modified: hello.txt = %q, err %v", got, err)
-	}
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		t.Fatalf("ReadDir failed: %v", err)
-	}
-	if len(entries) != 1 {
-		t.Errorf("entries in destination = %d, want only hello.txt", len(entries))
-	}
-}
-
 // TestPush_DigestMismatchLeavesDestinationUntouched confirms content that fails verification never replaces an existing directory.
 func TestPush_DigestMismatchLeavesDestinationUntouched(t *testing.T) {
 	archiveBytes := newArchiveFixture(t, "mydir", map[string]string{"a.txt": "hello"})

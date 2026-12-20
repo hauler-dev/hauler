@@ -419,13 +419,13 @@ jobs:
           ! hauler store sync --filename testdata/hauler-manifest-signatures.yaml --use-tlog-verify || exit 1
           ! hauler store sync --filename testdata/hauler-manifest-signatures.yaml --certificate-github-workflow-repository kubewarden/policy-server || exit 1
           rm -f other.pub
-          # verify extracting an image stored as both an index and a single platform image
-          hauler store extract ghcr.io/hauler-dev/kubewarden/audit-scanner:v1.35.0 --platform linux/amd64 --output audit-scanner
+          # verify extracting an image stored as both an index and a single platform image fails by tag and works by digest
+          ! hauler store extract ghcr.io/hauler-dev/kubewarden/audit-scanner:v1.35.0 --platform linux/amd64 || exit 1
+          AUDIT_INDEX=$(jq -r '.manifests[] | select(.annotations.kind == "dev.hauler/imageIndex" and (.annotations["org.opencontainers.image.ref.name"] | endswith("kubewarden/audit-scanner:v1.35.0"))) | .digest' store/index.json)
+          hauler store extract ghcr.io/hauler-dev/kubewarden/audit-scanner@$AUDIT_INDEX --platform linux/amd64 --output audit-scanner
           AUDIT_TAR=audit-scanner/ghcr_io_hauler_dev_kubewarden_audit_scanner_v1_35_0.tar
           docker load --input "$AUDIT_TAR"
           tar -xOf "$AUDIT_TAR" "$(tar -xOf "$AUDIT_TAR" manifest.json | jq -r '.[0].Config')" | jq -e '.architecture == "amd64"'
-          # verify a partial reference does not match
-          ! hauler store extract kubewarden/audit-scanner:v1.35 || exit 1
           rm -rf audit-scanner
 
       - name: Verify - hauler store serve

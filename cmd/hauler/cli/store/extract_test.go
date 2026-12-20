@@ -626,7 +626,7 @@ func pushTestImage(t *testing.T, ref string, cfg *gcrv1.ConfigFile, rOpts []remo
 }
 
 func TestExtractCmd_ImagesWithSameNameInDifferentRepos(t *testing.T) {
-	// a ref matches a stored ref whole or after a /, never as a bare substring
+	// a ref matches every stored ref containing it, like store remove, and each match writes its own tar
 	ctx := newTestContext(t)
 	host, rOpts := newLocalhostRegistry(t)
 	s := newTestStore(t)
@@ -643,7 +643,17 @@ func TestExtractCmd_ImagesWithSameNameInDifferentRepos(t *testing.T) {
 	if err := ExtractCmd(ctx, eo, s, "one/app:v1", nil); err != nil {
 		t.Fatalf("ExtractCmd: %v", err)
 	}
-	assertOnlyEntries(t, destDir, imageTarName(refs[0]), imageTarName(refs[3]))
+	want := []string{imageTarName(refs[0]), imageTarName(refs[1]), imageTarName(refs[2]), imageTarName(refs[3])}
+	slices.Sort(want)
+	assertOnlyEntries(t, destDir, want...)
+
+	// no tar is written when any match fails to resolve
+	destDir = t.TempDir()
+	eo = &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64"}
+	if err := ExtractCmd(ctx, eo, s, "one/app:v1", nil); err == nil || !strings.Contains(err.Error(), "does not match --platform") {
+		t.Fatalf("expected a platform mismatch error, got %v", err)
+	}
+	assertOnlyEntries(t, destDir)
 }
 
 func TestExtractCmd_ImageTarNameCollisionFails(t *testing.T) {
@@ -663,7 +673,7 @@ func TestExtractCmd_ImageTarNameCollisionFails(t *testing.T) {
 	if err := ExtractCmd(ctx, eo, s, "lib/app:v1", nil); err == nil || !strings.Contains(err.Error(), "both extract to") {
 		t.Fatalf("expected a tar name collision error, got %v", err)
 	}
-	assertOnlyEntries(t, destDir, imageTarName(host+"/a_b/lib/app:v1"))
+	assertOnlyEntries(t, destDir)
 }
 
 // pushTestIndex writes an index holding one image per config to ref, with platforms on the index entries only when withPlatforms is set
@@ -699,7 +709,7 @@ func pushTestIndex(t *testing.T, ref string, withPlatforms bool, rOpts []remote.
 }
 
 func TestExtractCmd_RefStoredAsIndexAndImage(t *testing.T) {
-	// a ref stored as both a full index and a single platform image writes one tar, preferring the index and falling back to the image
+	// a ref stored as both an index and a single platform image fails by tag, listing both digests, and extracts either one by digest
 	ctx := newTestContext(t)
 	host, rOpts := newLocalhostRegistry(t)
 	ref := host + "/myapp/both:v1"
@@ -718,12 +728,26 @@ func TestExtractCmd_RefStoredAsIndexAndImage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("idx.Digest: %v", err)
 	}
+	imgDigest, err := s390x.Digest()
+	if err != nil {
+		t.Fatalf("s390x.Digest: %v", err)
+	}
 
-	t.Run("prefers the index and audits its digest", func(t *testing.T) {
+	t.Run("tag fails and lists both digests", func(t *testing.T) {
+		destDir := t.TempDir()
+		eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/s390x"}
+		err := ExtractCmd(ctx, eo, s, "myapp/both:v1", nil)
+		if err == nil || !strings.Contains(err.Error(), idxDigest.String()) || !strings.Contains(err.Error(), imgDigest.String()) {
+			t.Fatalf("expected an error listing both digests, got %v", err)
+		}
+		assertOnlyEntries(t, destDir)
+	})
+
+	t.Run("index digest extracts from the index and audits its digest", func(t *testing.T) {
 		ro := auditCliOpts(t)
 		destDir := t.TempDir()
 		eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64"}
-		if err := ExtractCmd(ctx, eo, s, "myapp/both:v1", ro); err != nil {
+		if err := ExtractCmd(ctx, eo, s, "myapp/both:v1@"+idxDigest.String(), ro); err != nil {
 			t.Fatalf("ExtractCmd: %v", err)
 		}
 		assertOnlyEntries(t, destDir, imageTarName(ref))
@@ -737,24 +761,59 @@ func TestExtractCmd_RefStoredAsIndexAndImage(t *testing.T) {
 		}
 	})
 
-	t.Run("falls back to the image", func(t *testing.T) {
+	t.Run("image digest extracts the single platform image", func(t *testing.T) {
 		destDir := t.TempDir()
-		eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/s390x"}
-		if err := ExtractCmd(ctx, eo, s, "myapp/both:v1", nil); err != nil {
+		eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+		if err := ExtractCmd(ctx, eo, s, "myapp/both@"+imgDigest.String(), nil); err != nil {
 			t.Fatalf("ExtractCmd: %v", err)
 		}
 		got, _ := loadImageTar(t, filepath.Join(destDir, imageTarName(ref)))
 		assertSameImage(t, got, s390x)
 	})
 
-	t.Run("no match reports the index platforms", func(t *testing.T) {
+	t.Run("index digest reports the index platforms", func(t *testing.T) {
 		destDir := t.TempDir()
-		eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/ppc64le"}
-		if err := ExtractCmd(ctx, eo, s, "myapp/both:v1", nil); err == nil || !strings.Contains(err.Error(), "linux/amd64, linux/arm64") {
+		eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/s390x"}
+		if err := ExtractCmd(ctx, eo, s, "myapp/both:v1@"+idxDigest.String(), nil); err == nil || !strings.Contains(err.Error(), "linux/amd64, linux/arm64") {
 			t.Fatalf("expected an error listing the index platforms, got %v", err)
 		}
 		assertOnlyEntries(t, destDir)
 	})
+}
+
+func TestExtractCmd_TarModeFollowsUmask(t *testing.T) {
+	// the tar gets the same mode as an extracted file, so the umask applies
+	ctx := newTestContext(t)
+	host, rOpts := newLocalhostRegistry(t)
+	ref := host + "/myapp/mode:v1"
+	pushTestImage(t, ref, &gcrv1.ConfigFile{OS: "linux", Architecture: "amd64"}, rOpts)
+	s := newTestStore(t)
+	if _, err := s.AddImage(ctx, ref, "", false, "", false, "", rOpts...); err != nil {
+		t.Fatalf("AddImage: %v", err)
+	}
+
+	destDir := t.TempDir()
+	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+	if err := ExtractCmd(ctx, eo, s, "myapp/mode:v1", nil); err != nil {
+		t.Fatalf("ExtractCmd: %v", err)
+	}
+	ref0 := filepath.Join(t.TempDir(), "reference")
+	f, err := os.OpenFile(ref0, os.O_WRONLY|os.O_CREATE, 0o644)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	f.Close()
+	want, err := os.Stat(ref0)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	got, err := os.Stat(filepath.Join(destDir, imageTarName(ref)))
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if got.Mode().Perm() != want.Mode().Perm() {
+		t.Errorf("tar mode = %v, want %v", got.Mode().Perm(), want.Mode().Perm())
+	}
 }
 
 func TestExtractCmd_IndexWithoutPlatforms(t *testing.T) {
@@ -835,6 +894,63 @@ func TestExtractCmd_FailedTarWriteLeavesNoPartialFile(t *testing.T) {
 	assertOnlyEntries(t, destDir, imageTarName(ref))
 	if data, err := os.ReadFile(out); err != nil || string(data) != "previous tar" {
 		t.Errorf("existing tar = %q (%v), want it untouched", data, err)
+	}
+}
+
+func TestExtractCmd_CorruptBlobFails(t *testing.T) {
+	// a stored layer or config whose content no longer matches its digest fails the extract and leaves no tar, the same as files and charts
+	ctx := newTestContext(t)
+	host, rOpts := newLocalhostRegistry(t)
+	img, err := random.Image(1024, 1)
+	if err != nil {
+		t.Fatalf("random.Image: %v", err)
+	}
+	layers, err := img.Layers()
+	if err != nil {
+		t.Fatalf("img.Layers: %v", err)
+	}
+	ld, err := layers[0].Digest()
+	if err != nil {
+		t.Fatalf("layer.Digest: %v", err)
+	}
+	cd, err := img.ConfigName()
+	if err != nil {
+		t.Fatalf("img.ConfigName: %v", err)
+	}
+
+	for name, blob := range map[string]gcrv1.Hash{"layer": ld, "config": cd} {
+		t.Run(name, func(t *testing.T) {
+			ref := host + "/myapp/corrupt-" + name + ":v1"
+			tag, err := goname.NewTag(ref, goname.Insecure)
+			if err != nil {
+				t.Fatalf("goname.NewTag: %v", err)
+			}
+			if err := remote.Write(tag, img, rOpts...); err != nil {
+				t.Fatalf("remote.Write: %v", err)
+			}
+			s := newTestStore(t)
+			if _, err := s.AddImage(ctx, ref, "", false, "", false, "", rOpts...); err != nil {
+				t.Fatalf("AddImage: %v", err)
+			}
+
+			// flip one byte so the blob keeps its size but not its digest
+			p := filepath.Join(s.Root, "blobs", blob.Algorithm, blob.Hex)
+			data, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatalf("ReadFile: %v", err)
+			}
+			data[len(data)/2] ^= 0xff
+			if err := os.WriteFile(p, data, 0o644); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			destDir := t.TempDir()
+			eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+			if err := ExtractCmd(ctx, eo, s, "myapp/corrupt-"+name+":v1", nil); err == nil || !strings.Contains(err.Error(), "digest mismatch for image "+name) {
+				t.Fatalf("expected a %s digest mismatch error, got %v", name, err)
+			}
+			assertOnlyEntries(t, destDir)
+		})
 	}
 }
 
