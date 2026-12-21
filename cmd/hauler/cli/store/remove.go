@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
+	digest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"hauler.dev/go/hauler/v2/internal/flags"
@@ -81,13 +83,20 @@ func RemoveCmd(ctx context.Context, o *flags.RemoveOpts, s *store.Layout, ref st
 	}
 	var matches []match
 
+	// a digest ref also matches its repo stored by tag when the stored digest agrees (i.e. repo@sha256:... or repo:tag@sha256:...)
+	name, wantDigest, _ := strings.Cut(ref, "@")
+	if _, err := digest.Parse(wantDigest); err != nil {
+		wantDigest = ""
+	}
+
 	if err := s.Walk(func(reference string, desc ocispec.Descriptor) error {
 		registryRef := desc.Annotations[consts.ContainerdImageNameKey]
 		if registryRef == "" {
 			registryRef = desc.Annotations[ocispec.AnnotationRefName]
 		}
 
-		if !strings.Contains(reference, ref) && !strings.Contains(registryRef, ref) {
+		matchesRef := func(r string) bool { return strings.Contains(reference, r) || strings.Contains(registryRef, r) }
+		if !matchesRef(ref) && (wantDigest == "" || desc.Digest.String() != wantDigest || !matchesRef(name)) {
 			return nil
 		}
 
@@ -100,6 +109,8 @@ func RemoveCmd(ctx context.Context, o *flags.RemoveOpts, s *store.Layout, ref st
 	}); err != nil {
 		return err
 	}
+	// the walk order is random, so sort to list and remove matches the same way every run
+	slices.SortFunc(matches, func(a, b match) int { return strings.Compare(a.reference, b.reference) })
 
 	if len(matches) == 0 {
 		return fmt.Errorf("reference [%s] not found in store (use `hauler store info` to list store contents)", ref)
