@@ -167,7 +167,7 @@ func SyncCmd(ctx context.Context, o *flags.SyncOpts, s *store.Layout, rso *flags
 		}
 		// The manifest is output for the user, so it goes to workDir, not tempDir (removed when sync returns).
 		workDir := flags.ResolveWorkDir(ro)
-		err = ExtractCmd(ctx, &flags.ExtractOpts{StoreRootOpts: o.StoreRootOpts, DestinationDir: workDir}, s, fmt.Sprintf("hauler/%s-manifest.yaml:%s", parts[0], tag), nil)
+		err = ExtractCmd(ctx, &flags.ExtractOpts{StoreRootOpts: o.StoreRootOpts, DestinationDir: workDir, Force: true}, s, fmt.Sprintf("hauler/%s-manifest.yaml:%s", parts[0], tag), nil)
 		if err != nil {
 			return err
 		}

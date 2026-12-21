@@ -40,14 +40,12 @@ func TestExtractCmd_File(t *testing.T) {
 		t.Fatalf("storeFile: %v", err)
 	}
 
-	// reference.Parse("extract-me.txt") normalises to "hauler/extract-me.txt:latest"
-	// (DefaultNamespace = "hauler", DefaultTag = "latest"). ExtractCmd builds
-	// repo = RepositoryStr() + ":" + Identifier() = "hauler/extract-me.txt:latest"
-	// and uses strings.Contains against the stored ref — which matches exactly.
+	// the file is stored as hauler/extract-me.txt:latest and a ref matches it like store remove
 	ref := "hauler/extract-me.txt:latest"
 
 	destDir := t.TempDir()
 	eo := &flags.ExtractOpts{
+		Force:          true,
 		StoreRootOpts:  defaultRootOpts(s.Root),
 		DestinationDir: destDir,
 	}
@@ -83,6 +81,7 @@ func TestExtractCmd_Chart(t *testing.T) {
 
 	destDir := t.TempDir()
 	eo := &flags.ExtractOpts{
+		Force:          true,
 		StoreRootOpts:  defaultRootOpts(s.Root),
 		DestinationDir: destDir,
 	}
@@ -119,6 +118,7 @@ func TestExtractCmd_NotFound(t *testing.T) {
 	s := newTestStore(t)
 
 	eo := &flags.ExtractOpts{
+		Force:          true,
 		StoreRootOpts:  defaultRootOpts(s.Root),
 		DestinationDir: t.TempDir(),
 	}
@@ -177,9 +177,9 @@ func TestExtractCmd_OciArtifactKindImage(t *testing.T) {
 	}
 
 	// ExtractCmd receives the short ref (no registry prefix) as stored in AnnotationRefName.
-	// reference.Parse("oci-artifacts/myfile:v1") → repo "oci-artifacts/myfile:v1" matches.
 	destDir := t.TempDir()
 	eo := &flags.ExtractOpts{
+		Force:          true,
 		StoreRootOpts:  defaultRootOpts(s.Root),
 		DestinationDir: destDir,
 	}
@@ -260,6 +260,7 @@ func TestExtractCmd_OciImageIndex_NoBinFiles(t *testing.T) {
 
 	destDir := t.TempDir()
 	eo := &flags.ExtractOpts{
+		Force:          true,
 		StoreRootOpts:  defaultRootOpts(s.Root),
 		DestinationDir: destDir,
 	}
@@ -370,6 +371,7 @@ func TestExtractCmd_NestedImageIndex_NoBinFiles(t *testing.T) {
 
 	destDir := t.TempDir()
 	eo := &flags.ExtractOpts{
+		Force:          true,
 		StoreRootOpts:  defaultRootOpts(s.Root),
 		DestinationDir: destDir,
 	}
@@ -437,6 +439,7 @@ func TestExtractCmd_ContainerImage_WritesTar(t *testing.T) {
 
 	destDir := t.TempDir()
 	eo := &flags.ExtractOpts{
+		Force:          true,
 		StoreRootOpts:  defaultRootOpts(s.Root),
 		DestinationDir: destDir,
 	}
@@ -503,7 +506,7 @@ func TestExtractCmd_ContainerImageIndex_WritesTar(t *testing.T) {
 
 	t.Run("explicit platform", func(t *testing.T) {
 		destDir := t.TempDir()
-		eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64"}
+		eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64"}
 		if err := ExtractCmd(ctx, eo, s, "myapp/multiarch:v1", nil); err != nil {
 			t.Fatalf("ExtractCmd: %v", err)
 		}
@@ -520,7 +523,7 @@ func TestExtractCmd_ContainerImageIndex_WritesTar(t *testing.T) {
 			t.Skipf("no test platform for [%s]", runtime.GOARCH)
 		}
 		destDir := t.TempDir()
-		eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+		eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
 		if err := ExtractCmd(ctx, eo, s, "myapp/multiarch:v1", nil); err != nil {
 			t.Fatalf("ExtractCmd: %v", err)
 		}
@@ -530,7 +533,7 @@ func TestExtractCmd_ContainerImageIndex_WritesTar(t *testing.T) {
 
 	t.Run("no matching platform fails", func(t *testing.T) {
 		destDir := t.TempDir()
-		eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/s390x"}
+		eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/s390x"}
 		err := ExtractCmd(ctx, eo, s, "myapp/multiarch:v1", nil)
 		if err == nil || !strings.Contains(err.Error(), "linux/amd64, linux/arm64") {
 			t.Fatalf("expected an error listing available platforms, got %v", err)
@@ -541,7 +544,7 @@ func TestExtractCmd_ContainerImageIndex_WritesTar(t *testing.T) {
 	t.Run("platform without os or arch fails", func(t *testing.T) {
 		for _, p := range []string{"linux", "/arm64", "linux/"} {
 			destDir := t.TempDir()
-			eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: p}
+			eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: p}
 			if err := ExtractCmd(ctx, eo, s, "myapp/multiarch:v1", nil); err == nil || !strings.Contains(err.Error(), "expected os/arch") {
 				t.Errorf("--platform [%s]: expected an os/arch error, got %v", p, err)
 			}
@@ -572,7 +575,7 @@ func TestExtractCmd_ContainerImage_PlatformMismatchFails(t *testing.T) {
 	}
 
 	destDir := t.TempDir()
-	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64"}
+	eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64"}
 	if err := ExtractCmd(ctx, eo, s, "myapp/amd64only:v1", nil); err == nil || !strings.Contains(err.Error(), "does not match --platform") {
 		t.Fatalf("expected a platform mismatch error, got %v", err)
 	}
@@ -639,7 +642,7 @@ func TestExtractCmd_ImagesWithSameNameInDifferentRepos(t *testing.T) {
 	}
 
 	destDir := t.TempDir()
-	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+	eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
 	if err := ExtractCmd(ctx, eo, s, "one/app:v1", nil); err != nil {
 		t.Fatalf("ExtractCmd: %v", err)
 	}
@@ -649,11 +652,144 @@ func TestExtractCmd_ImagesWithSameNameInDifferentRepos(t *testing.T) {
 
 	// no tar is written when any match fails to resolve
 	destDir = t.TempDir()
-	eo = &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64"}
+	eo = &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64"}
 	if err := ExtractCmd(ctx, eo, s, "one/app:v1", nil); err == nil || !strings.Contains(err.Error(), "does not match --platform") {
 		t.Fatalf("expected a platform mismatch error, got %v", err)
 	}
 	assertOnlyEntries(t, destDir)
+}
+
+func TestExtractCmd_MatchesLikeRemove(t *testing.T) {
+	// a ref matches the store key or the full name with the registry, so another registry or a tagless ref behave like store remove
+	ctx := newTestContext(t)
+	host, rOpts := newLocalhostRegistry(t)
+	s := newTestStore(t)
+	refs := []string{host + "/match/app:v1", host + "/match/app:v2"}
+	for _, ref := range refs {
+		pushTestImage(t, ref, &gcrv1.ConfigFile{OS: "linux", Architecture: "amd64"}, rOpts)
+		if _, err := s.AddImage(ctx, ref, "", false, "", false, "", rOpts...); err != nil {
+			t.Fatalf("AddImage: %v", err)
+		}
+	}
+
+	tests := []struct {
+		ref  string
+		want []string
+	}{
+		{ref: host + "/match/app:v1", want: []string{imageTarName(refs[0])}},
+		{ref: "match/app:v2", want: []string{imageTarName(refs[1])}},
+		{ref: "match/app", want: []string{imageTarName(refs[0]), imageTarName(refs[1])}},
+		{ref: "other.example.com/match/app:v1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.ref, func(t *testing.T) {
+			destDir := t.TempDir()
+			eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+			err := ExtractCmd(ctx, eo, s, tt.ref, nil)
+			if tt.want == nil {
+				if err == nil || !strings.Contains(err.Error(), "not found in store") {
+					t.Fatalf("expected not found, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ExtractCmd: %v", err)
+			}
+			slices.Sort(tt.want)
+			assertOnlyEntries(t, destDir, tt.want...)
+		})
+	}
+}
+
+// withStdin feeds input to os.Stdin for the confirmation prompt
+func withStdin(t *testing.T, input string) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	if _, err := w.WriteString(input); err != nil {
+		t.Fatalf("write stdin: %v", err)
+	}
+	w.Close()
+	orig := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() {
+		os.Stdin = orig
+		r.Close()
+	})
+}
+
+func TestExtractCmd_Confirmation(t *testing.T) {
+	// without --force extract asks before writing anything, like store remove
+	ctx := newTestContext(t)
+	s := newTestStore(t)
+	url := seedFileInHTTPServer(t, "confirm-me.txt", "confirm content")
+	if err := storeFile(ctx, s, v1.File{Path: url}, defaultCliOpts(), defaultRootOpts(s.Root)); err != nil {
+		t.Fatalf("storeFile: %v", err)
+	}
+
+	tests := []struct {
+		input   string
+		written bool
+		wantErr string
+	}{
+		{input: "yes\n", written: true},
+		{input: "y\n", written: true},
+		{input: "no\n"},
+		{input: "", wantErr: "failed to read response"},
+		{input: "maybe\n", wantErr: "invalid response [maybe]"},
+	}
+	for _, tt := range tests {
+		t.Run(strings.TrimSpace(tt.input), func(t *testing.T) {
+			withStdin(t, tt.input)
+			destDir := t.TempDir()
+			eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+			err := ExtractCmd(ctx, eo, s, "confirm-me.txt", nil)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
+				}
+			} else if err != nil {
+				t.Fatalf("ExtractCmd: %v", err)
+			}
+			if tt.written {
+				assertOnlyEntries(t, destDir, "confirm-me.txt")
+			} else {
+				assertOnlyEntries(t, destDir)
+			}
+		})
+	}
+}
+
+func TestExtractCmd_MatchesListedInOrder(t *testing.T) {
+	// the store walk is unordered, so matches are sorted before they are listed and extracted
+	var logBuf bytes.Buffer
+	ctx := newLogCaptureContext(&logBuf)
+	s := newTestStore(t)
+	for _, name := range []string{"order-e.txt", "order-b.txt", "order-d.txt", "order-a.txt", "order-c.txt"} {
+		url := seedFileInHTTPServer(t, name, name)
+		if err := storeFile(ctx, s, v1.File{Path: url}, defaultCliOpts(), defaultRootOpts(s.Root)); err != nil {
+			t.Fatalf("storeFile: %v", err)
+		}
+	}
+
+	for i := 0; i < 5; i++ {
+		logBuf.Reset()
+		eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: t.TempDir()}
+		if err := ExtractCmd(ctx, eo, s, "order-", nil); err != nil {
+			t.Fatalf("ExtractCmd: %v", err)
+		}
+		var listed []string
+		for _, line := range strings.Split(logBuf.String(), "\n") {
+			if _, after, ok := strings.Cut(line, `"message":"  - [`); ok {
+				listed = append(listed, after)
+			}
+		}
+		if len(listed) != 5 || !slices.IsSorted(listed) {
+			t.Fatalf("matches listed out of order: %v", listed)
+		}
+	}
 }
 
 func TestExtractCmd_ImageTarNameCollisionFails(t *testing.T) {
@@ -669,7 +805,7 @@ func TestExtractCmd_ImageTarNameCollisionFails(t *testing.T) {
 	}
 
 	destDir := t.TempDir()
-	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+	eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
 	if err := ExtractCmd(ctx, eo, s, "lib/app:v1", nil); err == nil || !strings.Contains(err.Error(), "both extract to") {
 		t.Fatalf("expected a tar name collision error, got %v", err)
 	}
@@ -735,7 +871,7 @@ func TestExtractCmd_RefStoredAsIndexAndImage(t *testing.T) {
 
 	t.Run("tag fails and lists both digests", func(t *testing.T) {
 		destDir := t.TempDir()
-		eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/s390x"}
+		eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/s390x"}
 		err := ExtractCmd(ctx, eo, s, "myapp/both:v1", nil)
 		if err == nil || !strings.Contains(err.Error(), idxDigest.String()) || !strings.Contains(err.Error(), imgDigest.String()) {
 			t.Fatalf("expected an error listing both digests, got %v", err)
@@ -746,7 +882,7 @@ func TestExtractCmd_RefStoredAsIndexAndImage(t *testing.T) {
 	t.Run("index digest extracts from the index and audits its digest", func(t *testing.T) {
 		ro := auditCliOpts(t)
 		destDir := t.TempDir()
-		eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64"}
+		eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64"}
 		if err := ExtractCmd(ctx, eo, s, "myapp/both:v1@"+idxDigest.String(), ro); err != nil {
 			t.Fatalf("ExtractCmd: %v", err)
 		}
@@ -763,7 +899,7 @@ func TestExtractCmd_RefStoredAsIndexAndImage(t *testing.T) {
 
 	t.Run("image digest extracts the single platform image", func(t *testing.T) {
 		destDir := t.TempDir()
-		eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+		eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
 		if err := ExtractCmd(ctx, eo, s, "myapp/both@"+imgDigest.String(), nil); err != nil {
 			t.Fatalf("ExtractCmd: %v", err)
 		}
@@ -773,7 +909,7 @@ func TestExtractCmd_RefStoredAsIndexAndImage(t *testing.T) {
 
 	t.Run("index digest reports the index platforms", func(t *testing.T) {
 		destDir := t.TempDir()
-		eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/s390x"}
+		eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/s390x"}
 		if err := ExtractCmd(ctx, eo, s, "myapp/both:v1@"+idxDigest.String(), nil); err == nil || !strings.Contains(err.Error(), "linux/amd64, linux/arm64") {
 			t.Fatalf("expected an error listing the index platforms, got %v", err)
 		}
@@ -793,7 +929,7 @@ func TestExtractCmd_TarModeFollowsUmask(t *testing.T) {
 	}
 
 	destDir := t.TempDir()
-	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+	eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
 	if err := ExtractCmd(ctx, eo, s, "myapp/mode:v1", nil); err != nil {
 		t.Fatalf("ExtractCmd: %v", err)
 	}
@@ -837,14 +973,14 @@ func TestExtractCmd_IndexWithoutPlatforms(t *testing.T) {
 	}
 
 	destDir := t.TempDir()
-	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64"}
+	eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64"}
 	if err := ExtractCmd(ctx, eo, s, "myapp/noplatform:v1", nil); err != nil {
 		t.Fatalf("ExtractCmd: %v", err)
 	}
 	got, _ := loadImageTar(t, filepath.Join(destDir, imageTarName(ref)))
 	assertSameImage(t, got, imgs[1])
 
-	eo = &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: t.TempDir(), Platform: "linux/s390x"}
+	eo = &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: t.TempDir(), Platform: "linux/s390x"}
 	if err := ExtractCmd(ctx, eo, s, "myapp/noplatform:v1", nil); err == nil || !strings.Contains(err.Error(), "linux/amd64, linux/arm64") {
 		t.Fatalf("expected an error listing the config platforms, got %v", err)
 	}
@@ -887,7 +1023,7 @@ func TestExtractCmd_FailedTarWriteLeavesNoPartialFile(t *testing.T) {
 	if err := os.WriteFile(out, []byte("previous tar"), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+	eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
 	if err := ExtractCmd(ctx, eo, s, "myapp/broken:v1", nil); err == nil || !strings.Contains(err.Error(), "failed to write image tar") {
 		t.Fatalf("expected a tar write error, got %v", err)
 	}
@@ -945,7 +1081,7 @@ func TestExtractCmd_CorruptBlobFails(t *testing.T) {
 			}
 
 			destDir := t.TempDir()
-			eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+			eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
 			if err := ExtractCmd(ctx, eo, s, "myapp/corrupt-"+name+":v1", nil); err == nil || !strings.Contains(err.Error(), "digest mismatch for image "+name) {
 				t.Fatalf("expected a %s digest mismatch error, got %v", name, err)
 			}
@@ -970,7 +1106,7 @@ func TestExtractCmd_ImageByTagAndDigest(t *testing.T) {
 	}
 
 	destDir := t.TempDir()
-	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+	eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
 	if err := ExtractCmd(ctx, eo, s, "myapp/tagpin:v1@"+dg.String(), nil); err != nil {
 		t.Fatalf("ExtractCmd: %v", err)
 	}
@@ -997,7 +1133,7 @@ func TestExtractCmd_ImageByDigest(t *testing.T) {
 	}
 
 	destDir := t.TempDir()
-	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
+	eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir}
 	if err := ExtractCmd(ctx, eo, s, "myapp/pinned@"+dg.String(), nil); err != nil {
 		t.Fatalf("ExtractCmd: %v", err)
 	}
@@ -1021,7 +1157,7 @@ func TestExtractCmd_PlatformValidatedBeforeExtracting(t *testing.T) {
 		"linux/amd64,linux/arm64": "only one platform is supported",
 	} {
 		destDir := t.TempDir()
-		eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: p}
+		eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: p}
 		if err := ExtractCmd(ctx, eo, s, "hauler/platform-file.txt:latest", nil); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("--platform [%s]: expected an error containing %q, got %v", p, want, err)
 		}
@@ -1029,7 +1165,7 @@ func TestExtractCmd_PlatformValidatedBeforeExtracting(t *testing.T) {
 	}
 
 	destDir := t.TempDir()
-	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64"}
+	eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64"}
 	if err := ExtractCmd(ctx, eo, s, "hauler/platform-file.txt:latest", nil); err != nil {
 		t.Fatalf("ExtractCmd with --platform on a file: %v", err)
 	}
@@ -1047,7 +1183,7 @@ func TestExtractCmd_Arm64WithoutVariantMatchesV8(t *testing.T) {
 	}
 
 	destDir := t.TempDir()
-	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64/v8"}
+	eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: destDir, Platform: "linux/arm64/v8"}
 	if err := ExtractCmd(ctx, eo, s, "myapp/arm64only:v1", nil); err != nil {
 		t.Fatalf("ExtractCmd: %v", err)
 	}
@@ -1151,10 +1287,7 @@ func assertOnlyEntries(t *testing.T, dir string, want ...string) {
 }
 
 func TestExtractCmd_SubstringMatch(t *testing.T) {
-	// reference.Parse applies DefaultTag ("latest") when no tag is given, so
-	// Parse("hauler/extract-sub.txt") and Parse("hauler/extract-sub.txt:latest")
-	// produce the same repo string "hauler/extract-sub.txt:latest".
-	// This means a no-tag ref matches a stored "hauler/...:latest" key.
+	// a ref with no tag matches the stored hauler/extract-sub.txt:latest like store remove
 	ctx := newTestContext(t)
 	s := newTestStore(t)
 
@@ -1166,11 +1299,11 @@ func TestExtractCmd_SubstringMatch(t *testing.T) {
 
 	destDir := t.TempDir()
 	eo := &flags.ExtractOpts{
+		Force:          true,
 		StoreRootOpts:  defaultRootOpts(s.Root),
 		DestinationDir: destDir,
 	}
 
-	// No explicit tag — Parse adds ":latest" as default, which still matches.
 	if err := ExtractCmd(ctx, eo, s, "hauler/extract-sub.txt", nil); err != nil {
 		t.Fatalf("ExtractCmd with no-tag ref: %v", err)
 	}
@@ -1231,6 +1364,7 @@ func TestExtractCmd_CosignArtifactsProduceNoContainerImageWarning(t *testing.T) 
 
 	destDir := t.TempDir()
 	eo := &flags.ExtractOpts{
+		Force:          true,
 		StoreRootOpts:  defaultRootOpts(s.Root),
 		DestinationDir: destDir,
 	}
@@ -1281,6 +1415,7 @@ func TestExtractCmd_SuffixedSigKind_Skipped(t *testing.T) {
 
 	destDir := t.TempDir()
 	eo := &flags.ExtractOpts{
+		Force:          true,
 		StoreRootOpts:  defaultRootOpts(s.Root),
 		DestinationDir: destDir,
 	}

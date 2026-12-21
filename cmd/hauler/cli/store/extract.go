@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	goname "github.com/google/go-containerregistry/pkg/name"
@@ -95,8 +96,8 @@ func isContainerImageManifest(m ocispec.Manifest) bool {
 	return false
 }
 
-// imageMatch is a container image found by the walk, written to a tar once every match resolves
-type imageMatch struct {
+// extractMatch is an artifact found by the walk... images are written to tars once every matched image resolves
+type extractMatch struct {
 	reference string
 	desc      ocispec.Descriptor
 }
@@ -114,25 +115,15 @@ func ExtractCmd(ctx context.Context, o *flags.ExtractOpts, s *store.Layout, ref 
 		platform = p
 	}
 
-	r, err := reference.Parse(ref)
-	if err != nil {
-		return err
+	// a ref matches like store remove... a digest ref also matches its repo stored by tag when the stored digest agrees (i.e. repo@sha256:... or repo:tag@sha256:...)
+	name, wantDigest, _ := strings.Cut(ref, "@")
+	if _, err := digest.Parse(wantDigest); err != nil {
+		wantDigest = ""
 	}
 
-	// use the repository from the context and the identifier from the reference
-	repo := r.Context().RepositoryStr() + ":" + r.Identifier()
-
-	// a digest ref matches its repo stored by tag or by digest when the stored digest agrees (i.e. repo@sha256:... or repo:tag@sha256:...)
-	wantDigest := ""
-	if d, ok := r.(goname.Digest); ok {
-		repo, wantDigest = d.Context().RepositoryStr(), d.DigestStr()
-	}
-
-	found := false
-	var images []imageMatch
-	var extracted []string
+	var matches []extractMatch
 	if err := s.Walk(func(reference string, desc ocispec.Descriptor) error {
-		if !strings.Contains(reference, repo) || (wantDigest != "" && desc.Digest.String() != wantDigest) {
+		if !matchesStoreRef(reference, desc, ref) && (wantDigest == "" || desc.Digest.String() != wantDigest || !matchesStoreRef(reference, desc, name)) {
 			return nil
 		}
 
@@ -149,8 +140,38 @@ func ExtractCmd(ctx context.Context, o *flags.ExtractOpts, s *store.Layout, ref 
 			return nil
 		}
 
-		found = true
+		matches = append(matches, extractMatch{reference: reference, desc: desc})
+		return nil
+	}); err != nil {
+		return err
+	}
+	// the walk order is random, so sort to list and extract matches the same way every run
+	slices.SortFunc(matches, func(a, b extractMatch) int { return strings.Compare(a.reference, b.reference) })
 
+	if len(matches) == 0 {
+		return fmt.Errorf("reference [%s] not found in store (use `hauler store info` to list store contents)", ref)
+	}
+
+	l.Infof("found %d matching references:", len(matches))
+	for _, m := range matches {
+		l.Infof("  - [%s]", formatReference(m.reference, m.desc.Annotations[consts.KindAnnotationName]))
+	}
+
+	if !o.Force {
+		ok, err := confirmPrompt(fmt.Sprintf("are you sure you want to extract [%d] artifact(s) from the store?", len(matches)))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			l.Infof("successfully cancelled extraction of artifacts from store")
+			return nil
+		}
+		l.Infof("starting to extract artifacts from store...")
+	}
+
+	var images []extractMatch
+	var extracted []string
+	extract := func(reference string, desc ocispec.Descriptor) error {
 		rc, err := s.Fetch(ctx, desc)
 		if err != nil {
 			return err
@@ -182,9 +203,9 @@ func ExtractCmd(ctx context.Context, o *flags.ExtractOpts, s *store.Layout, ref 
 			}
 		}
 
-		// Container images are written as tars after the walk, so no tar is written unless every matched image resolves
+		// Container images are written as tars after every match is read, so no tar is written unless every matched image resolves
 		if isContainerImageManifest(m) {
-			images = append(images, imageMatch{reference: reference, desc: desc})
+			images = append(images, extractMatch{reference: reference, desc: desc})
 			return nil
 		}
 
@@ -202,12 +223,11 @@ func ExtractCmd(ctx context.Context, o *flags.ExtractOpts, s *store.Layout, ref 
 		extracted = append(extracted, desc.Digest.String())
 
 		return nil
-	}); err != nil {
-		return err
 	}
-
-	if !found {
-		return fmt.Errorf("reference [%s] not found in store (hint: use `hauler store info` to list store contents)", ref)
+	for _, m := range matches {
+		if err := extract(m.reference, m.desc); err != nil {
+			return err
+		}
 	}
 
 	// Container images are written as a docker load compatible tar with one platform
@@ -234,15 +254,8 @@ func ExtractCmd(ctx context.Context, o *flags.ExtractOpts, s *store.Layout, ref 
 }
 
 // extractImageTars resolves one platform of every matched image, then writes each to its own docker load compatible tar and returns the store digests used
-func extractImageTars(ctx context.Context, o *flags.ExtractOpts, storeDir string, platform *gv1.Platform, images []imageMatch) ([]string, error) {
+func extractImageTars(ctx context.Context, o *flags.ExtractOpts, storeDir string, platform *gv1.Platform, images []extractMatch) ([]string, error) {
 	l := log.FromContext(ctx)
-
-	if len(images) > 1 {
-		l.Infof("found %d matching images:", len(images))
-		for _, m := range images {
-			l.Infof("  - [%s]", formatReference(m.reference, m.desc.Annotations[consts.KindAnnotationName]))
-		}
-	}
 
 	p, err := layout.FromPath(storeDir)
 	if err != nil {

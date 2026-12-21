@@ -308,7 +308,7 @@ func TestExtractCmd_AuditEntry(t *testing.T) {
 	s, chartDigest := newChartStore(t)
 	ro := auditCliOpts(t)
 
-	eo := &flags.ExtractOpts{StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: t.TempDir()}
+	eo := &flags.ExtractOpts{Force: true, StoreRootOpts: defaultRootOpts(s.Root), DestinationDir: t.TempDir()}
 	if err := ExtractCmd(ctx, eo, s, "hauler/rancher-cluster-templates:0.5.2", ro); err != nil {
 		t.Fatalf("ExtractCmd: %v", err)
 	}
