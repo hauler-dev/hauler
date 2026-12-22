@@ -30,7 +30,7 @@ updates:
     directory: "/"
     schedule:
       interval: "daily"
-    target-branch: "release/2.1"
+    target-branch: "release/2.2"
     groups:
       kubernetes:
         patterns:
