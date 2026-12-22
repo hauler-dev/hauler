@@ -73,6 +73,40 @@ func formatReference(ref, kind string) string {
 	return fmt.Sprintf("%s [%s]", base, kind)
 }
 
+// matchesStoreRef reports whether ref is part of the store key or the full name with the registry, shared by remove and extract
+func matchesStoreRef(reference string, desc ocispec.Descriptor, ref string) bool {
+	registryRef := desc.Annotations[consts.ContainerdImageNameKey]
+	if registryRef == "" {
+		registryRef = desc.Annotations[ocispec.AnnotationRefName]
+	}
+	return strings.Contains(reference, ref) || strings.Contains(registryRef, ref)
+}
+
+// confirmPrompt asks a yes or no question on stdin and returns true for yes, shared by remove and extract
+func confirmPrompt(question string) (bool, error) {
+	fmt.Printf("  ↳ %s (yes/no) ", question)
+
+	reader := bufio.NewReader(os.Stdin)
+
+	line, err := reader.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, fmt.Errorf("failed to read response: [%w]... please answer 'yes' or 'no'", err)
+	}
+
+	response := strings.ToLower(strings.TrimSpace(line))
+
+	switch response {
+	case "yes", "y":
+		return true, nil
+	case "no", "n":
+		return false, nil
+	case "":
+		return false, fmt.Errorf("failed to read response... please answer 'yes' or 'no'")
+	default:
+		return false, fmt.Errorf("invalid response [%s]... please answer 'yes' or 'no'", response)
+	}
+}
+
 func RemoveCmd(ctx context.Context, o *flags.RemoveOpts, s *store.Layout, ref string, ro *flags.CliRootOpts, rso *flags.StoreRootOpts) error {
 	l := log.FromContext(ctx)
 
@@ -90,13 +124,7 @@ func RemoveCmd(ctx context.Context, o *flags.RemoveOpts, s *store.Layout, ref st
 	}
 
 	if err := s.Walk(func(reference string, desc ocispec.Descriptor) error {
-		registryRef := desc.Annotations[consts.ContainerdImageNameKey]
-		if registryRef == "" {
-			registryRef = desc.Annotations[ocispec.AnnotationRefName]
-		}
-
-		matchesRef := func(r string) bool { return strings.Contains(reference, r) || strings.Contains(registryRef, r) }
-		if !matchesRef(ref) && (wantDigest == "" || desc.Digest.String() != wantDigest || !matchesRef(name)) {
+		if !matchesStoreRef(reference, desc, ref) && (wantDigest == "" || desc.Digest.String() != wantDigest || !matchesStoreRef(reference, desc, name)) {
 			return nil
 		}
 
@@ -124,28 +152,15 @@ func RemoveCmd(ctx context.Context, o *flags.RemoveOpts, s *store.Layout, ref st
 	}
 
 	if !o.Force {
-		fmt.Printf("  ↳ are you sure you want to remove [%d] artifact(s) from the store? (yes/no) ", len(matches))
-
-		reader := bufio.NewReader(os.Stdin)
-
-		line, err := reader.ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			return fmt.Errorf("failed to read response: [%w]... please answer 'yes' or 'no'", err)
+		ok, err := confirmPrompt(fmt.Sprintf("are you sure you want to remove [%d] artifact(s) from the store?", len(matches)))
+		if err != nil {
+			return err
 		}
-
-		response := strings.ToLower(strings.TrimSpace(line))
-
-		switch response {
-		case "yes", "y":
-			l.Infof("starting to remove artifacts from store...")
-		case "no", "n":
+		if !ok {
 			l.Infof("successfully cancelled removal of artifacts from store")
 			return nil
-		case "":
-			return fmt.Errorf("failed to read response... please answer 'yes' or 'no'")
-		default:
-			return fmt.Errorf("invalid response [%s]... please answer 'yes' or 'no'", response)
 		}
+		l.Infof("starting to remove artifacts from store...")
 	}
 
 	// remove artifact(s)
