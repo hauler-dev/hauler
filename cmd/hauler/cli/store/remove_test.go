@@ -1,6 +1,8 @@
 package store
 
 import (
+	"bytes"
+	"slices"
 	"strings"
 	"testing"
 
@@ -219,5 +221,91 @@ func TestRemoveCmd_Force_MultipleMatches(t *testing.T) {
 
 	if n := countArtifactsInStore(t, s); n != 0 {
 		t.Errorf("expected 0 artifacts after removal of both, got %d", n)
+	}
+}
+
+func TestRemoveCmd_ByDigest(t *testing.T) {
+	// a digest ref finds an image added by tag when the stored digest agrees, and keeps the substring match
+	ctx := newTestContext(t)
+	host, rOpts := newLocalhostRegistry(t)
+	img1 := seedImage(t, host, "test/dg", "v1", rOpts...)
+	seedImage(t, host, "test/dg", "v2", rOpts...)
+	d1, err := img1.Digest()
+	if err != nil {
+		t.Fatalf("img1.Digest: %v", err)
+	}
+	other := "sha256:" + strings.Repeat("0", 64)
+
+	tests := []struct {
+		ref   string
+		found bool
+	}{
+		{ref: host + "/test/dg@" + d1.String(), found: true},
+		{ref: "test/dg@" + d1.String(), found: true},
+		{ref: "test/dg:v1@" + d1.String(), found: true},
+		{ref: "test/dg:v2@" + d1.String()},
+		{ref: "test/dg@" + other},
+	}
+	for _, tt := range tests {
+		t.Run(tt.ref, func(t *testing.T) {
+			s := newTestStore(t)
+			rso := defaultRootOpts(s.Root)
+			ro := defaultCliOpts()
+			for _, tag := range []string{"v1", "v2"} {
+				if err := storeImage(ctx, s, v1.Image{Name: host + "/test/dg:" + tag}, "", false, rso, ro, "", "", false); err != nil {
+					t.Fatalf("storeImage: %v", err)
+				}
+			}
+
+			err := RemoveCmd(ctx, &flags.RemoveOpts{Force: true}, s, tt.ref, ro, rso)
+			if !tt.found {
+				if err == nil || !strings.Contains(err.Error(), "not found in store") {
+					t.Fatalf("expected not found, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("RemoveCmd: %v", err)
+			}
+			var left []string
+			if err := s.Walk(func(reference string, _ ocispec.Descriptor) error {
+				left = append(left, reference)
+				return nil
+			}); err != nil {
+				t.Fatalf("walk: %v", err)
+			}
+			if len(left) != 1 || !strings.Contains(left[0], "test/dg:v2") {
+				t.Errorf("expected only test/dg:v2 left, got %v", left)
+			}
+		})
+	}
+}
+
+func TestRemoveCmd_MatchesListedInOrder(t *testing.T) {
+	// the store walk is unordered, so matches are sorted before they are listed and removed
+	for i := 0; i < 5; i++ {
+		var logBuf bytes.Buffer
+		ctx := newLogCaptureContext(&logBuf)
+		s := newTestStore(t)
+		for _, name := range []string{"order-e.txt", "order-b.txt", "order-d.txt", "order-a.txt", "order-c.txt"} {
+			url := seedFileInHTTPServer(t, name, name)
+			if err := storeFile(ctx, s, v1.File{Path: url}, defaultCliOpts(), defaultRootOpts(s.Root)); err != nil {
+				t.Fatalf("storeFile: %v", err)
+			}
+		}
+
+		logBuf.Reset()
+		if err := RemoveCmd(ctx, &flags.RemoveOpts{Force: true}, s, "order-", defaultCliOpts(), defaultRootOpts(s.Root)); err != nil {
+			t.Fatalf("RemoveCmd: %v", err)
+		}
+		var listed []string
+		for _, line := range strings.Split(logBuf.String(), "\n") {
+			if _, after, ok := strings.Cut(line, `"message":"  - [`); ok {
+				listed = append(listed, after)
+			}
+		}
+		if len(listed) != 5 || !slices.IsSorted(listed) {
+			t.Fatalf("matches listed out of order: %v", listed)
+		}
 	}
 }

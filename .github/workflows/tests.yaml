@@ -521,6 +521,11 @@ jobs:
           fi
           # verify remaining image not missing layers
           hauler store extract ghcr.io/hauler-dev/library/nginx:1.26-alpine --force
+          # verify an image added by tag is removed by its digest
+          NGINX_DIGEST=$(jq -r '.manifests[] | select(.annotations["org.opencontainers.image.ref.name"] == "hauler-dev/library/nginx:1.26-alpine") | .digest' store/index.json)
+          test -n "$NGINX_DIGEST"
+          hauler store remove ghcr.io/hauler-dev/library/nginx@$NGINX_DIGEST --force
+          ! hauler store info | grep -q "nginx:1.26" || exit 1
 
       - name: Verify - hauler store remove (chart)
         run: |
