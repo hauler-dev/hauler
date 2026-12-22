@@ -224,6 +224,7 @@ func TestLifecycle_Chart_AddSaveLoadExtract(t *testing.T) {
 	// Step 4: ExtractCmd -> .tgz in destDir.
 	destDir := t.TempDir()
 	extractOpts := &flags.ExtractOpts{
+		Force:          true,
 		StoreRootOpts:  defaultRootOpts(storeB.Root),
 		DestinationDir: destDir,
 	}
