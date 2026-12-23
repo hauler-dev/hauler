@@ -125,7 +125,17 @@ func NewChart(name string, opts *action.ChartPathOptions) (*Chart, error) {
 		chartRef = opts.RepoURL + "/" + name
 	}
 
-	chartPath, err := client.ChartPathOptions.LocateChart(chartRef, settings)
+	chartSettings := settings
+	if isUrl(client.ChartPathOptions.RepoURL) || isUrl(chartRef) {
+		filtered, cleanup, err := withoutUncachedRepos(settings)
+		if err != nil {
+			return nil, err
+		}
+		defer cleanup()
+		chartSettings = filtered
+	}
+
+	chartPath, err := client.ChartPathOptions.LocateChart(chartRef, chartSettings)
 	if err != nil {
 		// Helm echoes the raw repo URL, including any user:token or presigned query, in its errors.
 		return nil, audit.SanitizeError(err)
