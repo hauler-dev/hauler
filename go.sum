@@ -208,8 +208,10 @@ github.com/codahale/rfc6979 v0.0.0-20141003034818-6a90f24967eb h1:EDmT6Q9Zs+SbUo
 github.com/codahale/rfc6979 v0.0.0-20141003034818-6a90f24967eb/go.mod h1:ZjrT6AXHbDs86ZSdt/osfBi5qfexBrKUdONk989Wnk4=
 github.com/common-nighthawk/go-figure v0.0.0-20210622060536-734e95fb86be h1:J5BL2kskAlV9ckgEsNQXscjIaLiOYiZ75d4e94E6dcQ=
 github.com/common-nighthawk/go-figure v0.0.0-20210622060536-734e95fb86be/go.mod h1:mk5IQ+Y0ZeO87b858TlA645sVcEcbiX6YqP98kt+7+w=
-github.com/containerd/containerd/v2 v2.4.3 h1:5JQkoBtUy2fZ0STEQaGAh7OkdlbyF6YqXK+Mf9bpUNg=
-github.com/containerd/containerd/v2 v2.4.3/go.mod h1:Q0lyLjgnEgHApswwc51uUkJtTsBqCp6U/BB4xYqjW2M=
+github.com/containerd/callscreen v0.1.0 h1:qdPY9fpji4OTaoPINJvAmOE3SDu9O6963JQamMfk/WI=
+github.com/containerd/callscreen v0.1.0/go.mod h1:zhpfHayAWKyGFcfp0aV1qqOe+XZfAkx41QXtdMu6gn0=
+github.com/containerd/containerd/v2 v2.4.4 h1:RhTR+N7HsMtuxnsS8JhJwYAyXCk0Fa+SWMoTzv5SnR4=
+github.com/containerd/containerd/v2 v2.4.4/go.mod h1:t2YJTB/znOA5k700zvXn0c7osbSgByBCkQqFgONnS2c=
 github.com/containerd/errdefs v1.0.0 h1:tg5yIfIlQIrxYtu9ajqY42W3lpS19XqdxRQeEwYG8PI=
 github.com/containerd/errdefs v1.0.0/go.mod h1:+YBYIdtsnF4Iw6nWZhJcqGSg/dwvV7tyJ/kCkyJ2k+M=
 github.com/containerd/errdefs/pkg v0.3.0 h1:9IKJ06FvyNlexW690DXuQNx2KA2cUJXx151Xdx3ZPPE=
